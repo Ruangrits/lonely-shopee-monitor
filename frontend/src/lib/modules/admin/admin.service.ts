@@ -17,6 +17,15 @@ type StatePayload = {
 }
 
 export const adminService = {
+  async updateProductUnits(accountId: string, changes: Array<{ productName: string; unit: string }>): Promise<void> {
+    const response = await fetch(`${API_BASE}/api/orders/product-units/${encodeURIComponent(accountId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ changes }),
+    })
+    if (!response.ok) throw new Error('Product unit update failed')
+  },
+
   async updateImages(orderId: string, add: string[], remove: string[]): Promise<void> {
     const response = await fetch(`${API_BASE}/api/order-states/${orderId}/images`, {
       method: 'PUT',

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
-  import { replacementFor, type Order, type VariantChange } from '$lib/modules/dashboard/data'
+  import { quantityTotals, replacementFor, type Order, type VariantChange } from '$lib/modules/dashboard/data'
   import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
   import type { LocalOrderState, NoStockReason } from '../data'
   import { orderProcessingService } from '../order-processing.service'
@@ -30,7 +30,7 @@
   let formHeading: HTMLHeadingElement | undefined = $state()
   let statusButtons: HTMLDivElement | undefined = $state()
 
-  const totalQuantity = $derived(order.items.reduce((total, item) => total + item.quantity, 0))
+  const totals = $derived(quantityTotals(order.items))
 
   const uploadRequired = $derived(
     step === 'with_stock' || (step === 'no_stock' && noStockReason === 'different_variant')
@@ -145,10 +145,14 @@
             <span class="text-sm font-medium">{order.items.length} รายการ</span>
           {/if}
         </div>
-        <div class="flex items-baseline gap-1.5">
-          <span class="text-3xl leading-none font-extrabold tabular-nums sm:text-4xl">{totalQuantity}</span>
-          <span class="font-semibold">ชิ้น</span>
-        </div>
+        {#if totals.length === 1}
+          <div class="flex items-baseline gap-1.5">
+            <span class="text-3xl leading-none font-extrabold tabular-nums sm:text-4xl">{totals[0].quantity}</span>
+            <span class="font-semibold">{totals[0].unit}</span>
+          </div>
+        {:else if totals.length > 1}
+          <p class="font-semibold tabular-nums">{totals.map(({ quantity, unit }) => `${quantity} ${unit}`).join(' · ')}</p>
+        {/if}
       </div>
     </header>
 

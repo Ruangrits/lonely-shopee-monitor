@@ -11,7 +11,7 @@
     onUpdated: () => void
   } = $props()
 
-  type SheetMode = 'main' | 'change_status' | 'move_to_pending' | 'add_note' | 'edit_variants'
+  type SheetMode = 'main' | 'change_status' | 'move_to_pending' | 'add_note' | 'edit_variants' | 'edit_units'
   let mode = $state<SheetMode>('main')
   let newState = $state<'with_stock' | 'no_stock'>('with_stock')
   let newReason = $state<NoStockReason | ''>('')
@@ -21,6 +21,7 @@
   let errorMsg = $state('')
   let showImageManager = $state(false)
   let replacements = $state<string[]>([])
+  let unitDrafts = $state<Array<{ productName: string; originalUnit: string; unit: string }>>([])
 
   const orderState = $derived(localState?.state ?? 'pending')
 
@@ -47,6 +48,38 @@
       onUpdated()
     } catch {
       errorMsg = 'บันทึกตัวเลือกไม่สำเร็จ กรุณาลองใหม่'
+    } finally {
+      submitting = false
+    }
+  }
+
+  function editUnits() {
+    const products = new Map<string, { productName: string; originalUnit: string; unit: string }>()
+    for (const item of order.items) {
+      const productName = item.productName.normalize('NFC').trim().replace(/\s+/g, ' ')
+      if (!productName || products.has(productName)) continue
+      const unit = item.unit ?? ''
+      products.set(productName, { productName: item.productName, originalUnit: unit, unit })
+    }
+    unitDrafts = [...products.values()]
+    errorMsg = ''
+    mode = 'edit_units'
+  }
+
+  async function saveUnits(event: SubmitEvent) {
+    event.preventDefault()
+    if (submitting || !order.accountId) return
+    const changes = unitDrafts
+      .filter(({ unit, originalUnit }) => unit.trim() !== originalUnit)
+      .map(({ productName, unit }) => ({ productName, unit: unit.trim() }))
+    if (!changes.length) return
+    submitting = true
+    errorMsg = ''
+    try {
+      await adminService.updateProductUnits(order.accountId, changes)
+      onUpdated()
+    } catch {
+      errorMsg = 'บันทึกหน่วยสินค้าไม่สำเร็จ กรุณาลองใหม่'
     } finally {
       submitting = false
     }
@@ -205,6 +238,15 @@
             >แก้ไขตัวเลือกสินค้า</button>
           {/if}
 
+          {#if order.accountId && order.items.some(item => item.productName.trim())}
+            <button
+              type="button"
+              class="min-h-11 rounded-xl border border-slate-300 px-4 py-3 text-left text-sm font-semibold text-slate-800 hover:bg-slate-50"
+              onclick={editUnits}
+              disabled={submitting}
+            >ตั้งหน่วยสินค้า</button>
+          {/if}
+
           {#if orderState === 'pending'}
             <button
               class="text-left px-4 py-3 bg-success-50 text-success-200 border border-success-100 rounded-xl text-sm font-semibold hover:bg-success-100 transition-colors disabled:opacity-50"
@@ -255,6 +297,29 @@
           >ยกเลิก</button>
         </div>
 
+      {:else if mode === 'edit_units'}
+        <button class="min-h-11 text-sm text-slate-700" disabled={submitting} onclick={() => { mode = 'main'; errorMsg = '' }}>← กลับ</button>
+        <h2 class="text-lg font-bold text-slate-950">ตั้งหน่วยสินค้า</h2>
+        <p class="mt-1 text-sm text-slate-600">ใช้กับทุกออเดอร์ของสินค้านี้ในร้าน {order.accountName} เว้นว่างเพื่อใช้หน่วยเริ่มต้น</p>
+        <form class="mt-3 divide-y divide-slate-200" onsubmit={saveUnits}>
+          {#each unitDrafts as draft (draft.productName)}
+            <label class="grid gap-1.5 py-3 text-sm text-slate-700">
+              <span class="font-semibold text-slate-950 [overflow-wrap:anywhere]">{draft.productName}</span>
+              <span>หน่วยสินค้า</span>
+              <input
+                class="min-h-11 w-full rounded-lg border border-slate-300 px-3 text-base"
+                bind:value={draft.unit}
+                placeholder="เช่น คู่, ชุด, กล่อง"
+                maxlength={24}
+                disabled={submitting}
+              />
+            </label>
+          {/each}
+          <button class="mt-2 min-h-11 w-full rounded-xl bg-primary-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60" disabled={submitting || !unitDrafts.some(draft => draft.unit.trim() !== draft.originalUnit)}>
+            {submitting ? 'กำลังบันทึก...' : 'บันทึกหน่วยสินค้า'}
+          </button>
+        </form>
+
       {:else if mode === 'edit_variants'}
         <button class="min-h-11 text-sm text-slate-700" disabled={submitting} onclick={() => { mode = 'main'; errorMsg = '' }}>← กลับ</button>
         <h2 class="text-lg font-bold text-slate-950">แก้ไขตัวเลือกสินค้า</h2>
@@ -262,7 +327,7 @@
         <form class="mt-3 divide-y divide-slate-200" onsubmit={saveVariants}>
           {#each order.items as item, index}
             <label class="grid gap-1.5 py-3 text-sm text-slate-700">
-              <span class="font-semibold text-slate-950">{item.productName} · {item.quantity} ชิ้น</span>
+              <span class="font-semibold text-slate-950">{item.productName} · {item.quantity} {item.unit ?? 'ชิ้น'}</span>
               <span>ตัวเลือกเดิม {item.variant || 'ไม่มีตัวเลือก'}</span>
               <span class="font-medium">ตัวเลือกใหม่</span>
               <input

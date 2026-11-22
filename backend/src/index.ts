@@ -16,12 +16,14 @@ import { createAuthRoutes } from './routes/auth.routes.js'
 import { createOrderRoutes } from './routes/order.routes.js'
 import { createSettingsRoutes } from './routes/settings.routes.js'
 import { OrderStateStore } from './infrastructure/order-state.store.js'
+import { ProductUnitStore } from './infrastructure/product-unit.store.js'
 import { createOrderStateRoutes, createUploadRoutes, IMAGE_BASE } from './routes/order-state.routes.js'
 
 // --- Data directory (configurable via .env) ---
 const dataDir = path.resolve(process.env.DATA_DIR || './data')
 
 const orderStateStore = new OrderStateStore(path.join(dataDir, 'order-states.json'))
+const productUnits = new ProductUnitStore(path.join(dataDir, 'product-units.json'))
 
 // Auto-cleanup admin_completed entries older than 30 days on startup
 const autoCleanedCount = orderStateStore.cleanup(30)
@@ -81,7 +83,7 @@ app.use(express.json())
 app.use('/api/images', express.static(IMAGE_BASE))
 
 app.use('/api/auth', createAuthRoutes(checkAuthList, managePolling))
-app.use('/api/orders', createOrderRoutes(fetchOrdersList))
+app.use('/api/orders', createOrderRoutes(fetchOrdersList, productUnits))
 app.use('/api/settings', createSettingsRoutes(managePolling))
 app.use('/api/order-states', createOrderStateRoutes(orderStateStore))
 app.use('/api/uploads', createUploadRoutes())

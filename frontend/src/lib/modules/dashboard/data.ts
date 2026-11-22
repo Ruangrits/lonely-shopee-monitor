@@ -3,7 +3,17 @@ export interface OrderItem {
 	variant: string
 	variantOptions?: Array<{ label: string; value: string }>
 	quantity: number
+	unit?: string
 	imageUrl: string
+}
+
+export function quantityTotals(items: OrderItem[]): Array<{ unit: string; quantity: number }> {
+	const totals = new Map<string, number>()
+	for (const item of items) {
+		const unit = item.unit ?? 'ชิ้น'
+		totals.set(unit, (totals.get(unit) ?? 0) + item.quantity)
+	}
+	return Array.from(totals, ([unit, quantity]) => ({ unit, quantity }))
 }
 
 export interface VariantChange {
@@ -36,6 +46,7 @@ export interface Order {
 	orderTime: string
 	items: OrderItem[]
 	status: string
+	accountId?: string
 	accountName?: string
 	platform?: Platform
 }

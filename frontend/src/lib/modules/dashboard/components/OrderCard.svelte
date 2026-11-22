@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
-  import { replacementFor, type Order, type VariantChange } from '../data'
+  import { quantityTotals, replacementFor, type Order, type VariantChange } from '../data'
   import PlatformLogo from './PlatformLogo.svelte'
   import OrderItemRow from './OrderItemRow.svelte'
 
@@ -14,7 +14,7 @@
     onOpenImage?: (src: string, alt: string) => void
   } = $props()
 
-  const totalQty = $derived(order.items.reduce((sum, item) => sum + item.quantity, 0))
+  const totals = $derived(quantityTotals(order.items).map(({ quantity, unit }) => `${quantity} ${unit}`).join(' · '))
   const statusStyle = $derived(
     order.status === 'ยังไม่ดำเนินการ'
       ? 'bg-primary-50 text-primary-500'
@@ -82,7 +82,7 @@
         <p class="text-slate-700 [overflow-wrap:anywhere]"><strong>โน้ต</strong> {note}</p>
       {/if}
       {#if order.items.length > 1}
-        <p class="text-right font-semibold tabular-nums text-slate-700">รวม {order.items.length} รายการ · {totalQty} ชิ้น</p>
+        <p class="text-right font-semibold tabular-nums text-slate-700">รวม {order.items.length} รายการ · {totals}</p>
       {/if}
     </div>
   {/if}

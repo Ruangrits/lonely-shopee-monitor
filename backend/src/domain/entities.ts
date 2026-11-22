@@ -3,6 +3,7 @@ export interface OrderItem {
   variant: string
   variantOptions?: Array<{ label: string; value: string }>
   quantity: number
+  unit?: string
   imageUrl: string
 }
 

@@ -90,7 +90,7 @@
       if (ordersResult.isRight) {
         const data = ordersResult.getRight()
         shopeeOrders = (data.accounts ?? []).flatMap(acc =>
-          acc.toShipOrders.map(o => ({ ...o, accountName: acc.accountName, platform: acc.platform }))
+          acc.toShipOrders.map(o => ({ ...o, accountId: acc.accountId, accountName: acc.accountName, platform: acc.platform }))
         )
         console.log('[Admin] refreshOrders OK — orders:', shopeeOrders.length)
       } else {

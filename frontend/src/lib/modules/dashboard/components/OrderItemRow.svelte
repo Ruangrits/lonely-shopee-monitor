@@ -75,11 +75,11 @@
         {/if}
       </div>
 
-      <div class="order-item-quantity min-w-24 border-l border-primary-100 bg-primary-50 px-2.5 py-2.5 text-center text-primary-500 sm:min-w-28 sm:px-3.5">
+      <div class="order-item-quantity min-w-24 max-w-36 border-l border-primary-100 bg-primary-50 px-2.5 py-2.5 text-center text-primary-500 sm:min-w-28 sm:max-w-44 sm:px-3.5">
         <div class="order-item-quantity-label mb-1 text-sm font-medium text-slate-700 {emphasizeQuantity ? 'sm:text-base' : ''}">จำนวนที่สั่ง</div>
         <div class="order-item-quantity-value flex flex-wrap items-baseline justify-center gap-x-1">
           <span class="leading-none font-extrabold tabular-nums {emphasizeQuantity ? 'text-3xl sm:text-4xl' : 'text-2xl sm:text-3xl'}">{item.quantity}</span>
-          <span class="order-item-quantity-unit text-sm font-semibold">ชิ้น</span>
+          <span class="order-item-quantity-unit min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{item.unit ?? 'ชิ้น'}</span>
         </div>
       </div>
     </div>
