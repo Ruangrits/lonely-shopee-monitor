@@ -16,15 +16,21 @@ export const orderProcessingService = {
       .toFuture()
   },
 
-  setOrderState(
+  async saveProcessing(
     orderId: string,
-    payload: { state: LocalOrderState['state']; reason?: LocalOrderState['reason']; imageUrls: string[]; note?: string }
-  ): Future<unknown, LocalOrderState> {
-    return client.post(`/api/order-states/${orderId}`)
-      .withBody(JSON.stringify(payload))
-      .fetch().readToJson()
-      .deserialize<unknown, LocalOrderState>((j) => Either.Right(j as LocalOrderState))
-      .toFuture()
+    payload: { state: LocalOrderState['state']; reason?: LocalOrderState['reason']; imageUrls: string[] }
+  ): Promise<LocalOrderState> {
+    const res = await fetch(`${API_BASE}/api/order-states/${orderId}/processing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) throw new Error(`Save failed: ${res.status}`)
+    return res.json() as Promise<LocalOrderState>
+  },
+
+  imageUrl(path: string): string {
+    return `${API_BASE}/api/images/${path}`
   },
 
   async uploadImages(orderId: string, files: File[]): Promise<{ imageUrls: string[] }> {

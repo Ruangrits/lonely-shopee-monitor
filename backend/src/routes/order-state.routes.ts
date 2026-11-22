@@ -111,6 +111,69 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
   })
 
+  router.post('/:orderId/processing', (req, res) => {
+    const { orderId } = req.params
+    if (!SAFE_ID.test(orderId)) {
+      res.status(400).json({ error: 'Invalid orderId' })
+      return
+    }
+    try {
+      const { state, reason, imageUrls, note, error } = validateOrderStateBody(req.body ?? {})
+      if (error || !Array.isArray(imageUrls) ||
+          (state !== 'with_stock' && state !== 'no_stock') ||
+          (state === 'no_stock' && !reason) ||
+          (state === 'with_stock' && reason) ||
+          ((state === 'with_stock' || reason === 'different_variant') && !imageUrls.length)) {
+        res.status(400).json({ error: error || 'Invalid processing status or missing photos' })
+        return
+      }
+      const existing = store.get(orderId)
+      if (existing && existing.state !== 'pending' &&
+          (state !== existing.state || reason !== existing.reason)) {
+        res.status(409).json({ error: 'Order status has already changed' })
+        return
+      }
+      const localState: LocalOrderState = existing && existing.state !== 'pending'
+        ? { ...existing, imageUrls: [...new Set([...existing.imageUrls, ...imageUrls])] }
+        : {
+            orderId, state, reason: reason as LocalOrderState['reason'], imageUrls,
+            note: note === undefined ? existing?.note : note.trim() || undefined,
+            processedAt: new Date().toISOString(),
+            variantChanges: existing?.variantChanges,
+          }
+      store.set(localState)
+      res.json(localState)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown error'
+      res.status(500).json({ error: message })
+    }
+  })
+
+  router.put('/:orderId/images', (req, res) => {
+    const { orderId } = req.params
+    const { add, remove } = req.body ?? {}
+    if (!SAFE_ID.test(orderId) ||
+        !Array.isArray(add) || !add.every(url => typeof url === 'string') ||
+        !Array.isArray(remove) || !remove.every(url => typeof url === 'string')) {
+      res.status(400).json({ error: 'Invalid image update' })
+      return
+    }
+    try {
+      const existing = store.get(orderId)
+      if (!existing || existing.state === 'pending') {
+        res.status(409).json({ error: 'Order status has already changed' })
+        return
+      }
+      const removed = new Set<string>(remove)
+      const imageUrls = [...new Set([...existing.imageUrls.filter(url => !removed.has(url)), ...add])]
+      store.set({ ...existing, imageUrls })
+      res.json({ imageUrls })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown error'
+      res.status(500).json({ error: message })
+    }
+  })
+
   router.post('/:orderId', (req, res) => {
     if (!SAFE_ID.test(req.params.orderId)) {
       res.status(400).json({ error: 'Invalid orderId' })

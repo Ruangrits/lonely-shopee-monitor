@@ -1,11 +1,12 @@
 <script lang="ts">
   import { adminService } from '../admin.service'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
+  import { untrack } from 'svelte'
 
   let { orderId, existingImageUrls, onSave, onClose }: {
     orderId: string
     existingImageUrls: string[]
-    onSave: (urls: string[]) => void
+    onSave: () => void
     onClose: () => void
   } = $props()
 
@@ -13,7 +14,8 @@
     ? `${window.location.protocol}//${window.location.hostname}:3001`
     : 'http://localhost:3001')
 
-  let keepUrls = $state([...existingImageUrls])
+  const initialImageUrls = untrack(() => [...existingImageUrls])
+  let keepUrls = $state([...initialImageUrls])
   let pendingFiles = $state<File[]>([])
   let pendingPreviews = $state<string[]>([])
   let saving = $state(false)
@@ -55,9 +57,10 @@
         const uploaded = await adminService.uploadImages(orderId, pendingFiles)
         newUrls = uploaded.imageUrls
       }
-      onSave([...keepUrls, ...newUrls])
+      await adminService.updateImages(orderId, newUrls, initialImageUrls.filter(url => !keepUrls.includes(url)))
+      onSave()
     } catch {
-      errorMsg = 'อัพโหลดไม่สำเร็จ กรุณาลองใหม่'
+      errorMsg = 'บันทึกรูปภาพไม่สำเร็จ กรุณาลองใหม่'
     } finally {
       saving = false
     }

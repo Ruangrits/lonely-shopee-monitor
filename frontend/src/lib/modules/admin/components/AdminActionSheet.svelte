@@ -156,30 +156,13 @@
     }
   }
 
-  async function handleImageSave(urls: string[]) {
-    if (!localState) return
-    try {
-      const payload = {
-        state: localState.state,
-        reason: localState.reason,
-        imageUrls: urls,
-        note: localState.note,
-      }
-      await adminService.updateOrderState(order.orderId, payload).promise
-      showImageManager = false
-      onUpdated()
-    } catch {
-      errorMsg = 'บันทึกรูปภาพไม่สำเร็จ'
-      showImageManager = false
-    }
-  }
 </script>
 
 {#if showImageManager && localState}
   <AdminImageManagerDialog
     orderId={order.orderId}
     existingImageUrls={localState.imageUrls}
-    onSave={handleImageSave}
+    onSave={() => { showImageManager = false; onUpdated() }}
     onClose={() => showImageManager = false}
   />
 {:else}

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte'
+  import { tick } from 'svelte'
+  import ImageLightbox from '$lib/components/ImageLightbox.svelte'
   import { replacementFor, type Order, type VariantChange } from '$lib/modules/dashboard/data'
   import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
   import type { LocalOrderState, NoStockReason } from '../data'
@@ -18,27 +19,25 @@
 
   let step = $state<Step>('choose')
   let noStockReason = $state<NoStockReason | ''>('')
-  let photos = $state<{ file: File; preview: string }[]>([])
-  let note = $state('')
+  let pendingFiles = $state<File[]>([])
+  let uploadedUrls = $state<string[] | undefined>()
+  let saved = $state<LocalOrderState>()
   let submitting = $state(false)
   let errorMsg = $state('')
   let photoError = $state('')
+  let enlargedPhoto = $state<{ src: string; alt: string } | null>(null)
+  let scrollRegion: HTMLDivElement
   let formHeading: HTMLHeadingElement | undefined = $state()
   let statusButtons: HTMLDivElement | undefined = $state()
 
   const totalQuantity = $derived(order.items.reduce((total, item) => total + item.quantity, 0))
 
-  onDestroy(clearPhotos)
-
   const uploadRequired = $derived(
     step === 'with_stock' || (step === 'no_stock' && noStockReason === 'different_variant')
   )
 
-  const canSubmit = $derived(
-    step !== 'choose' &&
-    (step === 'no_stock' ? noStockReason !== '' : true) &&
-    (!uploadRequired || photos.length > 0) &&
-    !submitting
+  const canPickPhotos = $derived(
+    !submitting && pendingFiles.length === 0 && (step === 'with_stock' || noStockReason !== '')
   )
 
   async function chooseStatus(status: Exclude<Step, 'choose'>) {
@@ -51,8 +50,8 @@
   async function returnToStatus(status: Exclude<Step, 'choose'>) {
     step = 'choose'
     noStockReason = ''
-    clearPhotos()
-    note = ''
+    pendingFiles = []
+    uploadedUrls = undefined
     errorMsg = ''
     photoError = ''
     await tick()
@@ -63,22 +62,16 @@
     const input = e.target as HTMLInputElement
     if (!input.files) return
     const files = Array.from(input.files)
+    input.value = ''
+    if (!canPickPhotos || !files.length) return
     const accepted = files.filter(file => imageTypes.includes(file.type) && file.size <= maxImageBytes)
     photoError = accepted.length < files.length
       ? 'บางรูปแนบไม่ได้ กรุณาใช้ JPG, PNG, WEBP หรือ GIF ขนาดไม่เกิน 10 MB ต่อรูป'
       : ''
-    photos = [...photos, ...accepted.map(file => ({ file, preview: URL.createObjectURL(file) }))]
-    input.value = ''
-  }
-
-  function removePhoto(preview: string) {
-    URL.revokeObjectURL(preview)
-    photos = photos.filter(photo => photo.preview !== preview)
-  }
-
-  function clearPhotos() {
-    for (const { preview } of photos) URL.revokeObjectURL(preview)
-    photos = []
+    if (accepted.length) {
+      pendingFiles = accepted
+      void submit()
+    }
   }
 
   function closeDialog() {
@@ -86,33 +79,40 @@
   }
 
   async function submit() {
-    if (!canSubmit) return
+    if (submitting || step === 'choose' || (step === 'no_stock' && !noStockReason) ||
+        (uploadRequired && !pendingFiles.length)) return
     submitting = true
     errorMsg = ''
     try {
-      let imageUrls: string[] = []
-      if (photos.length > 0) {
-        const uploaded = await orderProcessingService.uploadImages(order.orderId, photos.map(({ file }) => file))
-        imageUrls = uploaded.imageUrls
+      if (pendingFiles.length && !uploadedUrls) {
+        const uploaded = await orderProcessingService.uploadImages(order.orderId, pendingFiles)
+        uploadedUrls = uploaded.imageUrls
       }
 
       const payload = {
-        state: (step === 'with_stock' ? 'with_stock' : 'no_stock') as LocalOrderState['state'],
-        reason: step === 'no_stock' ? (noStockReason as NoStockReason) : undefined,
-        imageUrls,
-        note: note.trim() || undefined,
+        state: step,
+        reason: step === 'no_stock' && noStockReason ? noStockReason : undefined,
+        imageUrls: uploadedUrls ?? [],
       }
 
-      const result = await orderProcessingService.setOrderState(order.orderId, payload).promise
-      if (result.isRight) {
-        onProcessed(result.getRight())
-      } else {
-        errorMsg = 'บันทึกไม่สำเร็จ กรุณาลองใหม่'
-      }
+      saved = await orderProcessingService.saveProcessing(order.orderId, payload)
+      pendingFiles = []
+      uploadedUrls = undefined
+      onProcessed(saved)
     } catch {
-      errorMsg = 'เกิดข้อผิดพลาด กรุณาลองใหม่'
+      errorMsg = 'บันทึกไม่สำเร็จ กรุณาลองใหม่'
+      return
+    } finally {
+      submitting = false
     }
-    submitting = false
+
+    if (!saved?.imageUrls.length) {
+      onClose()
+      return
+    }
+
+    await tick()
+    if (scrollRegion) scrollRegion.scrollTop = scrollRegion.scrollHeight
   }
 </script>
 
@@ -153,7 +153,7 @@
     </header>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scroll region needs keyboard access even when the items contain no controls.) -->
-    <div class="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500" role="region" aria-label="รายการสินค้า" tabindex="0">
+    <div class="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500" role="region" aria-label="รายการสินค้า" tabindex="0" bind:this={scrollRegion}>
       <div class="px-4 sm:px-6">
         <div class="divide-y divide-slate-200">
           {#each order.items as item, index}
@@ -183,36 +183,51 @@
         </div>
       </div>
     {:else}
-      <div class="shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6 [@media(max-height:480px)]:py-2">
+      <div class="shrink-0 border-t border-slate-200 bg-white px-4 py-1.5 sm:px-6">
         {#if errorMsg}
           <p class="mb-2 text-sm text-red-800" role="alert">{errorMsg}</p>
         {/if}
         <div class="flex items-center justify-between gap-3">
-          <p class="text-sm font-medium tabular-nums text-slate-700" aria-live="polite">แนบแล้ว {photos.length} รูป</p>
-          <button
-            type="button"
-            class="min-h-11 min-w-32 rounded-lg bg-primary-500 px-4 py-2 text-sm font-semibold text-white transition-[filter] enabled:hover:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500"
-            disabled={!canSubmit}
-            onclick={submit}
-          >
-            {submitting ? 'กำลังบันทึก...' : 'ยืนยัน'}
-          </button>
+          <p class="text-sm font-medium tabular-nums text-slate-700" role="status">
+            {#if submitting}
+              กำลังบันทึก{pendingFiles.length ? ` ${pendingFiles.length} รูป` : ''}…
+            {:else if saved}
+              บันทึกแล้ว {saved.imageUrls.length} รูป
+            {:else if step === 'with_stock' || noStockReason === 'different_variant'}
+              รอแนบรูปสินค้า
+            {/if}
+          </p>
+          {#if !submitting && (errorMsg || saved || noStockReason === 'out_of_stock')}
+            <button
+              type="button"
+              class="min-h-11 shrink-0 rounded-lg bg-[#008354] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 active:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
+              onclick={saved && !errorMsg ? closeDialog : submit}
+            >
+              {errorMsg ? 'ลองบันทึกอีกครั้ง' : saved ? 'เสร็จ' : 'บันทึกสถานะ'}
+            </button>
+          {/if}
         </div>
       </div>
     {/if}
   </div>
 </div>
 
+{#if enlargedPhoto}
+  <ImageLightbox src={enlargedPhoto.src} alt={enlargedPhoto.alt} onClose={() => enlargedPhoto = null} />
+{/if}
+
 {#snippet statusForm()}
   <section class="border-t border-slate-200 bg-slate-50 px-4 py-4 sm:px-6" aria-labelledby="order-status-form-title">
     <div class="mb-3 flex items-center gap-3">
-      <button
-        type="button"
-        class="min-h-11 shrink-0 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
-        onclick={() => returnToStatus(step === 'with_stock' ? 'with_stock' : 'no_stock')}
-        disabled={submitting}
-        aria-label="กลับ"
-      >← กลับ</button>
+      {#if !saved}
+        <button
+          type="button"
+          class="min-h-11 shrink-0 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+          onclick={() => returnToStatus(step === 'with_stock' ? 'with_stock' : 'no_stock')}
+          disabled={submitting}
+          aria-label="กลับ"
+        >← กลับ</button>
+      {/if}
       <h3 id="order-status-form-title" class="scroll-mt-4 text-base font-semibold text-slate-950" tabindex="-1" bind:this={formHeading}>
         {step === 'with_stock' ? 'มีของ — แนบรูปสินค้า' : 'ไม่มีของ — ระบุสาเหตุ'}
       </h3>
@@ -224,7 +239,7 @@
         id="order-no-stock-reason"
         class="mb-4 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900"
         bind:value={noStockReason}
-        disabled={submitting}
+        disabled={submitting || !!saved || pendingFiles.length > 0}
       >
         <option value="">เลือกสาเหตุ</option>
         <option value="out_of_stock">สินค้าหมด</option>
@@ -233,16 +248,16 @@
     {/if}
 
     <p id="order-photo-requirement" class="mb-2 text-sm text-slate-700">
-      {uploadRequired ? 'แนบรูปสินค้าอย่างน้อย 1 รูป' : 'แนบรูปประกอบได้ (ไม่บังคับ)'}
+      {step === 'no_stock' && !noStockReason ? 'เลือกสาเหตุก่อนแนบรูป' : 'ระบบจะบันทึกรูปทันทีหลังถ่ายหรือเลือกไฟล์'}
     </p>
     <div class="grid grid-cols-2 gap-2 sm:gap-3">
       <label class="relative flex min-h-12 min-w-0 items-center justify-center gap-2 rounded-xl border border-primary-200 bg-primary-50 px-2 py-2 text-center text-sm font-semibold text-rose-800 hover:bg-primary-100 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary-500">
-        <input type="file" accept="image/*" capture="environment" class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="ถ่ายรูป" aria-describedby="order-photo-requirement" disabled={submitting} onchange={addFiles} />
+        <input type="file" accept="image/*" capture="environment" class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="ถ่ายรูป" aria-describedby="order-photo-requirement" disabled={!canPickPhotos} onchange={addFiles} />
         <span class="material-icons-outlined md-18 shrink-0" aria-hidden="true">photo_camera</span>
         ถ่ายรูป
       </label>
       <label class="relative flex min-h-12 min-w-0 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-2 py-2 text-center text-sm font-semibold text-slate-800 hover:bg-slate-100 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary-500">
-        <input type="file" accept={imageTypes.join(',')} multiple class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="เลือกรูปจากเครื่อง" aria-describedby="order-photo-requirement" disabled={submitting} onchange={addFiles} />
+        <input type="file" accept={imageTypes.join(',')} multiple class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="เลือกรูปจากเครื่อง" aria-describedby="order-photo-requirement" disabled={!canPickPhotos} onchange={addFiles} />
         <span class="material-icons-outlined md-18 shrink-0" aria-hidden="true">photo_library</span>
         เลือกรูปจากเครื่อง
       </label>
@@ -251,33 +266,23 @@
       <p class="mt-2 text-sm text-red-800" role="alert">{photoError}</p>
     {/if}
 
-    {#if photos.length > 0}
+    {#if saved?.imageUrls.length}
       <ul class="mt-3 flex flex-wrap gap-2" aria-label="รูปที่แนบ">
-        {#each photos as { preview }, i (preview)}
-          <li class="relative size-16 sm:size-20">
-            <img src={preview} alt="รูปที่แนบ {i + 1}" class="size-full rounded-lg border border-slate-200 object-cover" decoding="async" />
+        {#each saved.imageUrls as image, i (image)}
+          {@const src = orderProcessingService.imageUrl(image)}
+          {@const alt = `รูปที่แนบ ${i + 1}`}
+          <li class="size-16 sm:size-20">
             <button
               type="button"
-              class="absolute top-0 right-0 flex size-11 items-start justify-end rounded-lg p-1 text-white focus-visible:outline-2 focus-visible:outline-primary-500 disabled:opacity-50"
-              aria-label="ลบรูปที่ {i + 1}"
-              onclick={() => removePhoto(preview)}
-              disabled={submitting}
-            ><span class="flex size-6 items-center justify-center rounded-full bg-slate-950/80 text-sm" aria-hidden="true">✕</span></button>
+              class="block size-full cursor-zoom-in overflow-hidden rounded-lg border border-slate-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500"
+              aria-label="ดูรูปที่แนบ {i + 1}"
+              onclick={() => enlargedPhoto = { src, alt }}
+            >
+              <img {src} {alt} class="size-full object-cover" decoding="async" />
+            </button>
           </li>
         {/each}
       </ul>
     {/if}
-
-    <div class="mt-4">
-      <label for="order-note" class="mb-1.5 block text-sm font-medium text-slate-700">โน้ต (ไม่บังคับ)</label>
-      <textarea
-        id="order-note"
-        class="w-full resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900"
-        rows={2}
-        placeholder="เพิ่มข้อความสำหรับออเดอร์นี้..."
-        bind:value={note}
-        disabled={submitting}
-      ></textarea>
-    </div>
   </section>
 {/snippet}

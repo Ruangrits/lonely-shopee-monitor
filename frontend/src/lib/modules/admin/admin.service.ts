@@ -17,6 +17,15 @@ type StatePayload = {
 }
 
 export const adminService = {
+  async updateImages(orderId: string, add: string[], remove: string[]): Promise<void> {
+    const response = await fetch(`${API_BASE}/api/order-states/${orderId}/images`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ add, remove }),
+    })
+    if (!response.ok) throw new Error('Image update failed')
+  },
+
   async updateVariants(orderId: string, variantChanges: NonNullable<LocalOrderState['variantChanges']>): Promise<void> {
     const response = await fetch(`${API_BASE}/api/order-states/${encodeURIComponent(orderId)}/variants`, {
       method: 'PUT',

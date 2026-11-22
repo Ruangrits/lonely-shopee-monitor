@@ -103,7 +103,6 @@
 
   function handleProcessed(state: LocalOrderState) {
     localStates = [...localStates.filter(s => s.orderId !== state.orderId), state]
-    selectedPending = null
   }
 
   function openImage(src: string, alt: string) {
