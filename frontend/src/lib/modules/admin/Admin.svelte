@@ -245,7 +245,7 @@
           onclick={() => selectedEntry = entry}
           aria-label="จัดการออเดอร์ {entry.order.orderId}"
         >
-          <OrderCard order={entry.order} />
+          <OrderCard order={entry.order} variantChanges={entry.localState?.variantChanges} />
           {#if entry.localState?.reason || entry.localState?.note}
             <div class="w-full bg-white border border-grey-100 rounded-xl px-3 py-2 flex flex-col gap-1">
               {#if entry.localState.reason}

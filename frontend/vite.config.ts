@@ -12,6 +12,6 @@ export default defineConfig({
 				path.resolve('../lonely-web-lib'),
 			]
 		},
-		allowedHosts: ['llmnt.sytes.net']
+		allowedHosts: ['lonely.sytes.net']
 	}
 });

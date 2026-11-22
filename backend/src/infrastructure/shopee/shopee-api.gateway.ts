@@ -10,6 +10,38 @@ const SHOPEE_IMAGE_CDN = 'https://cf.shopee.co.th/file/'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ApiResponse = { code: number; data: any; message?: string }
 
+const COLOR_VALUE = /^(?:(?:สี\s*)?(?:ขาว|ดำ|แดง|ฟ้า|น้ำเงิน|กรม(?:ท่า)?|เขียว|เหลือง|ส้ม|ชมพู|ม่วง|น้ำตาล|เทา|ครีม|เบจ|โอรส|ทอง)(?:อ่อน|เข้ม|พาสเทล)?|black|white|red|blue|navy|green|yellow|orange|pink|purple|brown|gr[ae]y|cream|beige)$/iu
+const LETTER_SIZE = /^(?:[2-9]?X[SL]|X{2,3}[SL]|S|M|L)$/i
+
+function parseVariantOptions(variant: string): OrderItem['variantOptions'] {
+  const parts = variant.split(/[,，]/u).map(value => value.trim())
+  if (parts.some(value => !value)) return undefined
+
+  const [style, ...sizes] = parts
+  if (/^(?:แบบ\s*)?\d{2}\s+\S/u.test(style) &&
+      sizes.length === 2 && sizes.every(size => /^\d{1,3}$/.test(size))) {
+    return [
+      { label: 'แบบ', value: style.replace(/^แบบ\s*/u, '') },
+      { label: 'ไซส์', value: sizes.join(', ') },
+    ]
+  }
+
+  const hasColor = parts.some(value => COLOR_VALUE.test(value) || /^(?:สี|colou?r)\s*[:：]/iu.test(value))
+  const options = parts.map(value => {
+    const explicit = /^(สี|colou?r|ขนาด|ไซ[ซส]์?|size)\s*[:：]\s*(.+)$/iu.exec(value)
+    if (explicit) {
+      return { label: /^(?:สี|colou?r)$/iu.test(explicit[1]) ? 'สี' : 'ขนาด', value: explicit[2].trim() }
+    }
+    if (COLOR_VALUE.test(value)) return { label: 'สี', value: value.replace(/^สี\s*/u, '') }
+    if (LETTER_SIZE.test(value) || (parts.length === 2 && hasColor && /^\d{1,3}$/.test(value))) {
+      return { label: 'ขนาด', value }
+    }
+    return undefined
+  })
+
+  return options.every(option => option !== undefined) ? options : undefined
+}
+
 export class ShopeeApiGateway implements OrderGateway {
   constructor(
     private auth: ShopeeAuthGateway,
@@ -174,6 +206,7 @@ export class ShopeeApiGateway implements OrderGateway {
           items.push({
             productName: item.name || '',
             variant: variant,
+            variantOptions: parseVariantOptions(variant),
             quantity: item.amount || 1,
             imageUrl: item.image ? `${SHOPEE_IMAGE_CDN}${item.image}` : '',
           })

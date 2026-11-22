@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Order } from '$lib/modules/dashboard/data'
+  import { replacementFor, variantIdentity, type Order, type VariantChange } from '$lib/modules/dashboard/data'
   import type { LocalOrderState, NoStockReason } from '$lib/modules/order-processing/data'
   import { adminService } from '../admin.service'
   import AdminImageManagerDialog from './AdminImageManagerDialog.svelte'
@@ -11,7 +11,7 @@
     onUpdated: () => void
   } = $props()
 
-  type SheetMode = 'main' | 'change_status' | 'move_to_pending' | 'add_note'
+  type SheetMode = 'main' | 'change_status' | 'move_to_pending' | 'add_note' | 'edit_variants'
   let mode = $state<SheetMode>('main')
   let newState = $state<'with_stock' | 'no_stock'>('with_stock')
   let newReason = $state<NoStockReason | ''>('')
@@ -20,8 +20,37 @@
   let submitting = $state(false)
   let errorMsg = $state('')
   let showImageManager = $state(false)
+  let replacements = $state<string[]>([])
 
   const orderState = $derived(localState?.state ?? 'pending')
+
+  function editVariants() {
+    replacements = order.items.map((_, index) => replacementFor(order.items, index, localState?.variantChanges ?? []) ?? '')
+    errorMsg = ''
+    mode = 'edit_variants'
+  }
+
+  async function saveVariants(event: SubmitEvent) {
+    event.preventDefault()
+    if (submitting) return
+    submitting = true
+    errorMsg = ''
+    const changes: VariantChange[] = []
+    for (const [itemIndex, item] of order.items.entries()) {
+      const replacementVariant = replacements[itemIndex].trim()
+      if (replacementVariant && replacementVariant !== item.variant.trim()) {
+        changes.push({ ...variantIdentity(order.items, itemIndex), replacementVariant })
+      }
+    }
+    try {
+      await adminService.updateVariants(order.orderId, changes)
+      onUpdated()
+    } catch {
+      errorMsg = 'บันทึกตัวเลือกไม่สำเร็จ กรุณาลองใหม่'
+    } finally {
+      submitting = false
+    }
+  }
 
   async function confirmMoveToPending() {
     submitting = true
@@ -162,7 +191,7 @@
     aria-modal="true"
     tabindex={-1}
   >
-    <div class="bg-white w-full max-w-lg rounded-t-2xl px-4 pb-6 pt-3">
+    <div class="bg-white w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-2xl px-4 pb-6 pt-3">
 
       <!-- Handle -->
       <div class="flex justify-center mb-3">
@@ -184,6 +213,14 @@
 
       {#if mode === 'main'}
         <div class="flex flex-col gap-2">
+
+          {#if order.items.length > 0 && orderState !== 'admin_completed'}
+            <button
+              class="text-left px-4 py-3 bg-primary-50 text-primary-500 border border-primary-100 rounded-xl text-sm font-semibold hover:bg-primary-100"
+              onclick={editVariants}
+              disabled={submitting}
+            >แก้ไขตัวเลือกสินค้า</button>
+          {/if}
 
           {#if orderState === 'pending'}
             <button
@@ -234,6 +271,30 @@
             onclick={onClose}
           >ยกเลิก</button>
         </div>
+
+      {:else if mode === 'edit_variants'}
+        <button class="min-h-11 text-sm text-slate-700" disabled={submitting} onclick={() => { mode = 'main'; errorMsg = '' }}>← กลับ</button>
+        <h2 class="text-lg font-bold text-slate-950">แก้ไขตัวเลือกสินค้า</h2>
+        <p class="mt-1 text-sm text-slate-600">ล้างช่องตัวเลือกใหม่เพื่อกลับไปใช้ตัวเลือกเดิม</p>
+        <form class="mt-3 divide-y divide-slate-200" onsubmit={saveVariants}>
+          {#each order.items as item, index}
+            <label class="grid gap-1.5 py-3 text-sm text-slate-700">
+              <span class="font-semibold text-slate-950">{item.productName} · {item.quantity} ชิ้น</span>
+              <span>ตัวเลือกเดิม {item.variant || 'ไม่มีตัวเลือก'}</span>
+              <span class="font-medium">ตัวเลือกใหม่</span>
+              <input
+                class="min-h-11 w-full rounded-lg border border-slate-300 px-3 text-base"
+                bind:value={replacements[index]}
+                placeholder="เช่น สีแดง 120"
+                maxlength={160}
+                disabled={submitting}
+              />
+            </label>
+          {/each}
+          <button class="w-full min-h-11 rounded-xl bg-primary-500 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60" disabled={submitting}>
+            {submitting ? 'กำลังบันทึก...' : 'บันทึกตัวเลือก'}
+          </button>
+        </form>
 
       {:else if mode === 'move_to_pending'}
         <div class="flex items-center gap-2 mb-4">

@@ -13,9 +13,15 @@ services:
       - SHOPEE_PASSWORD_2=${SHOPEE_PASSWORD_2:-}
       - POLLING_INTERVAL=${POLLING_INTERVAL:-300}
       - DATA_DIR=/app/data
+      - IMAGE_DIR=/app/image-verify
       - HEADLESS=false
     volumes:
       - shopee-data:/app/data
+      - type: bind
+        source: ${NAS_IMAGE_DIR:-/Volumes/public/lonely-monitor/image-verify}
+        target: /app/image-verify
+        bind:
+          create_host_path: false
     restart: unless-stopped
 
   frontend:

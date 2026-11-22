@@ -1,75 +1,104 @@
 <script lang="ts">
-	import type { Order } from '../data'
-	import PlatformLogo from './PlatformLogo.svelte'
+  import type { Snippet } from 'svelte'
+  import { replacementFor, type Order, type VariantChange } from '../data'
+  import PlatformLogo from './PlatformLogo.svelte'
+  import OrderItemRow from './OrderItemRow.svelte'
 
-	let { order }: { order: Order } = $props()
+  let { order, variantChanges = [], note, statusDetails, onOpenOrder, orderActionLabel, onOpenImage }: {
+    order: Order
+    variantChanges?: VariantChange[]
+    note?: string
+    statusDetails?: Snippet
+    onOpenOrder?: () => void
+    orderActionLabel?: string
+    onOpenImage?: (src: string, alt: string) => void
+  } = $props()
 
-	const totalQty = $derived(order.items.reduce((sum, item) => sum + item.quantity, 0))
-
-	const statusStyle = $derived(
-		order.status === 'ดำเนินการแล้ว'
-			? 'bg-success-50 text-success-200 border-success-100'
-			: 'bg-primary-50 text-primary-500 border-primary-100'
-	)
+  const totalQty = $derived(order.items.reduce((sum, item) => sum + item.quantity, 0))
+  const statusStyle = $derived(
+    order.status === 'ยังไม่ดำเนินการ'
+      ? 'bg-primary-50 text-primary-500'
+      : ['ไม่มีของ', 'ไม่มีสินค้า'].includes(order.status)
+        ? 'bg-red-50 text-red-800'
+        : ['ดำเนินการแล้ว', 'มีของ', 'เสร็จสิ้น'].includes(order.status)
+          ? 'bg-emerald-50 text-emerald-800'
+          : 'bg-amber-50 text-amber-900'
+  )
 </script>
 
-<div class="bg-white border border-grey-100 rounded-xl p-3 sm:p-4 shadow-sm">
-	<!-- Header -->
-	<div class="flex justify-between items-start gap-2 mb-3">
-		<div class="flex items-center gap-1.5 flex-wrap min-w-0">
-			<PlatformLogo platform={order.platform} size={20} />
-			{#if order.accountName}
-				<span class="text-grey-400 text-2xs font-semibold">{order.accountName}</span>
-			{/if}
-			<span class="text-grey-200 text-xs">•</span>
-			<span class="text-primary-400 text-xs font-semibold">#{order.orderId}</span>
-			<span class="text-grey-200 text-xs">•</span>
-			<span class="text-grey-300 text-xs">👤 {order.buyerName || '-'}</span>
-		</div>
-		<span class="text-2xs px-2 sm:px-3 py-1 rounded-full font-semibold border shrink-0 {statusStyle}">
-			{order.status}
-		</span>
-	</div>
+<div class="group relative isolate w-full overflow-hidden rounded-2xl border border-slate-200 bg-white text-left text-slate-950 shadow-sm {onOpenOrder ? 'transition-shadow hover:shadow-md' : ''}">
+  {#if onOpenOrder}
+    <button
+      type="button"
+      class="absolute inset-0 z-10 cursor-pointer rounded-2xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500"
+      aria-label={orderActionLabel ?? `ดูรายละเอียดออเดอร์ ${order.orderId}`}
+      onclick={onOpenOrder}
+    ></button>
+  {/if}
+  <div class="order-card-header order-card-section border-b border-slate-200 px-3.5 py-3 sm:px-5">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm [overflow-wrap:anywhere] sm:gap-x-4">
+      <div class="order-card-account flex min-w-0 items-center gap-1.5 text-sm font-semibold">
+        <PlatformLogo platform={order.platform} size={20} />
+        {#if order.accountName}
+          <span class="min-w-0 text-slate-700">{order.accountName}</span>
+        {/if}
+      </div>
+      <span class="font-semibold tabular-nums text-primary-500">#{order.orderId}</span>
+      <span class="inline-flex min-w-0 items-center gap-1 text-slate-600">
+        <span class="material-icons-outlined md-12 shrink-0" aria-hidden="true">person</span>
+        <span class="sr-only">ลูกค้า</span>
+        <span class="min-w-0">{order.buyerName || '—'}</span>
+      </span>
+      <span class="inline-flex items-center gap-1 whitespace-nowrap text-slate-600">
+        <span class="material-icons-outlined md-12 shrink-0" aria-hidden="true">calendar_today</span>
+        <span class="sr-only">วันที่สั่งซื้อ</span>
+        <span>{order.orderTime || '—'}</span>
+      </span>
+      <span class="ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs leading-tight font-semibold {statusStyle}">
+        <span
+          class="size-1.5 shrink-0 rounded-full bg-current"
+          class:pending-shake={order.status === 'ยังไม่ดำเนินการ'}
+          aria-hidden="true"
+        ></span>
+        {order.status === 'มีของ' ? 'ดำเนินการแล้ว' : order.status}
+      </span>
+    </div>
+    {#if statusDetails}
+      <div class="mt-2.5 border-t border-slate-200 pt-2.5">
+        {@render statusDetails()}
+      </div>
+    {/if}
+  </div>
 
-	<!-- Items -->
-	{#each order.items as item}
-		<div class="flex items-center gap-3 sm:gap-3.5 py-3 border-t border-grey-100">
-			{#if item.imageUrl}
-				<img
-					src={item.imageUrl}
-					alt={item.productName}
-					class="w-16 h-16 object-cover rounded-lg border border-primary-100 shrink-0"
-				/>
-			{:else}
-				<div class="w-16 h-16 bg-primary-50 rounded-lg flex items-center justify-center shrink-0 border border-primary-100 text-2xl">
-					📷
-				</div>
-			{/if}
+  <div class="order-card-items order-card-section divide-y divide-slate-200 px-3.5 sm:px-5">
+    {#each order.items as item, index}
+      <OrderItemRow {item} replacement={replacementFor(order.items, index, variantChanges)} {onOpenImage} />
+    {/each}
+  </div>
 
-			<div class="flex-1 min-w-0">
-				<div class="text-grey-400 text-sm font-medium leading-snug">{item.productName}</div>
-				{#if item.variant}
-					<div class="text-grey-300 text-xs mt-1">
-						ตัวเลือก: <span class="text-primary-300 font-medium">{item.variant}</span>
-					</div>
-				{/if}
-			</div>
+  {#if note || order.items.length > 1}
+    <div class="order-card-footer order-card-section border-t border-slate-200 px-3.5 py-2.5 text-sm sm:px-5">
+      {#if note}
+        <p class="text-slate-700 [overflow-wrap:anywhere]"><strong>โน้ต</strong> {note}</p>
+      {/if}
+      {#if order.items.length > 1}
+        <p class="text-right font-semibold tabular-nums text-slate-700">รวม {order.items.length} รายการ · {totalQty} ชิ้น</p>
+      {/if}
+    </div>
+  {/if}
 
-			<div class="text-center shrink-0 px-2 sm:px-4">
-				<div class="text-primary-400 text-2xl sm:text-3xl font-extrabold leading-none">{item.quantity}</div>
-				<div class="text-grey-300 text-2xs mt-0.5">ชิ้น</div>
-			</div>
-		</div>
-	{/each}
-
-	<!-- Footer -->
-	<div class="flex justify-between items-center pt-2.5 border-t border-grey-100 mt-1">
-		<div class="flex items-center gap-1 text-grey-200 text-xs">
-			<svg class="w-3.5 h-3.5 text-grey-200" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-				<circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" />
-			</svg>
-			<span>{order.orderTime || '-'}</span>
-		</div>
-		<div class="text-primary-300 text-xs font-semibold">รวม {totalQty} ชิ้น</div>
-	</div>
 </div>
+
+<style>
+  @media (prefers-reduced-motion: no-preference) {
+    .pending-shake {
+      animation: pending-shake 1.5s ease-in-out infinite;
+    }
+  }
+
+  @keyframes pending-shake {
+    0%, 25%, 100% { transform: translateX(0); }
+    2.5%, 7.5%, 12.5%, 17.5%, 22.5% { transform: translateX(-1.5px); }
+    5%, 10%, 15%, 20% { transform: translateX(1.5px); }
+  }
+</style>

@@ -1,6 +1,7 @@
 export interface OrderItem {
   productName: string
   variant: string
+  variantOptions?: Array<{ label: string; value: string }>
   quantity: number
   imageUrl: string
 }

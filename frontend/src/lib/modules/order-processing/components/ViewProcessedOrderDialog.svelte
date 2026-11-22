@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { Order } from '$lib/modules/dashboard/data'
-  import type { LocalOrderState } from '../data'
+  import { replacementFor, type Order } from '$lib/modules/dashboard/data'
+  import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
+  import { noStockReasonLabels, type LocalOrderState } from '../data'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
 
   const API_BASE = import.meta.env.VITE_API_BASE_URL || (typeof window !== 'undefined'
@@ -16,16 +17,13 @@
   let lightboxUrl = $state<string | null>(null)
   let lightboxAlt = $state('')
 
-  const stateLabel = $derived(localState.state === 'with_stock' ? 'มีของ' : 'ไม่มีของ')
+  const stateLabel = $derived(localState.state === 'with_stock' ? 'ดำเนินการแล้ว' : 'ไม่มีสินค้า')
   const stateStyle = $derived(
     localState.state === 'with_stock'
       ? 'bg-success-50 text-success-200 border-success-100'
       : 'bg-danger-50 text-danger-200 border-danger-100'
   )
-  const reasonLabel = $derived(
-    localState.reason === 'out_of_stock' ? 'สินค้าหมด' :
-    localState.reason === 'different_variant' ? 'มีสินค้า (สี/ไซซ์/ขนาด) อื่น แต่แบบเดียวกัน' : ''
-  )
+  const reasonLabel = $derived(localState.reason ? noStockReasonLabels[localState.reason] : '')
   const processedTime = $derived(() => {
     try {
       return new Date(localState.processedAt).toLocaleString('th-TH', {
@@ -57,43 +55,32 @@
         <h2 class="text-grey-400 font-bold text-base">รายละเอียดคำสั่งซื้อ</h2>
         <span class="text-2xs px-2 py-1 rounded-full font-semibold border {stateStyle}">{stateLabel}</span>
       </div>
-      <button class="text-grey-300 hover:text-grey-400 p-1 text-lg" onclick={onClose} aria-label="ปิด">✕</button>
+      <button class="min-h-11 min-w-11 rounded-lg text-lg text-slate-700 hover:bg-slate-100" onclick={onClose} aria-label="ปิด">✕</button>
     </div>
 
     <!-- Order info -->
     <div class="px-4 py-3 border-b border-grey-100">
       <div class="text-xs text-grey-300 mb-2">#{order.orderId} · {order.buyerName || '-'}</div>
-      {#each order.items as item}
-        <div class="flex gap-3 py-2 border-t border-grey-100 first:border-t-0">
-          {#if item.imageUrl}
-            <img src={item.imageUrl} alt={item.productName} class="w-16 h-16 object-cover rounded-lg border border-primary-100 shrink-0" />
-          {:else}
-            <div class="w-16 h-16 bg-primary-50 rounded-lg flex items-center justify-center text-2xl shrink-0">📷</div>
-          {/if}
-          <div class="flex-1 min-w-0">
-            <div class="text-grey-400 text-sm font-medium leading-snug">{item.productName}</div>
-            {#if item.variant}
-              <div class="text-grey-300 text-xs mt-0.5">ตัวเลือก: <span class="text-primary-300 font-medium">{item.variant}</span></div>
-            {/if}
-            <div class="text-primary-400 text-sm font-bold mt-1">x{item.quantity}</div>
-          </div>
-        </div>
-      {/each}
+      <div class="divide-y divide-slate-200">
+        {#each order.items as item, index}
+          <OrderItemRow {item} replacement={replacementFor(order.items, index, localState.variantChanges ?? [])} />
+        {/each}
+      </div>
     </div>
 
     <!-- Processing result -->
     <div class="px-4 py-4 space-y-3">
 
       {#if reasonLabel}
-        <div class="flex items-start gap-2">
-          <span class="text-grey-200 text-xs shrink-0 mt-0.5">สาเหตุ:</span>
-          <span class="text-danger-200 text-sm font-medium">{reasonLabel}</span>
+        <div class="rounded-lg bg-red-50 px-3 py-2 text-red-900">
+          <div class="text-sm font-semibold">สาเหตุ</div>
+          <div class="font-semibold">{reasonLabel}</div>
         </div>
       {/if}
 
       {#if localState.imageUrls.length > 0}
         <div>
-          <div class="text-grey-200 text-xs mb-2">รูปแนบ ({localState.imageUrls.length} ใบ)</div>
+          <div class="mb-2 text-sm font-semibold text-slate-700">รูปหลักฐาน ({localState.imageUrls.length} รูป)</div>
           <div class="grid grid-cols-3 gap-2">
             {#each localState.imageUrls as url, i}
               <button

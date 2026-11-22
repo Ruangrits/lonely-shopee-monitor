@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { Router } from 'express'
 import multer from 'multer'
 import fs from 'fs'
 import path from 'path'
-import type { OrderStateStore, LocalOrderState } from '../infrastructure/order-state.store.js'
+import type { OrderStateStore, LocalOrderState, VariantChange } from '../infrastructure/order-state.store.js'
 
 export const IMAGE_BASE = process.env.IMAGE_DIR || '/Volumes/public/lonely-monitor/image-verify'
 
@@ -40,7 +41,7 @@ const upload = multer({
     },
     filename: (_req, file, cb) => {
       const ext = MIME_TO_EXT[file.mimetype] || '.jpg'
-      cb(null, `${Date.now()}${ext}`)
+      cb(null, `${randomUUID()}${ext}`)
     },
   }),
   limits: { fileSize: 10 * 1024 * 1024 },
@@ -129,6 +130,7 @@ export function createOrderStateRoutes(store: OrderStateStore) {
         imageUrls: validated.imageUrls ?? [],
         note: validated.note?.trim() || undefined,
         processedAt: new Date().toISOString(),
+        variantChanges: store.get(orderId)?.variantChanges,
       }
       store.set(localState)
       res.status(201).json(localState)
@@ -150,7 +152,7 @@ export function createOrderStateRoutes(store: OrderStateStore) {
         res.status(400).json({ error: validated.error })
         return
       }
-      const existing = store.getAll().find(s => s.orderId === orderId)
+      const existing = store.get(orderId)
       const localState: LocalOrderState = {
         orderId,
         state: validated.state as LocalOrderState['state'],
@@ -158,9 +160,57 @@ export function createOrderStateRoutes(store: OrderStateStore) {
         imageUrls: validated.imageUrls ?? [],
         note: validated.note?.trim() || undefined,
         processedAt: existing?.processedAt ?? new Date().toISOString(),
+        variantChanges: existing?.variantChanges,
       }
       store.set(localState)
       res.status(200).json(localState)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown error'
+      res.status(500).json({ error: message })
+    }
+  })
+
+  router.put('/:orderId/variants', (req, res) => {
+    const { orderId } = req.params
+    if (!SAFE_ID.test(orderId)) {
+      res.status(400).json({ error: 'Invalid orderId' })
+      return
+    }
+    const changes: unknown = req.body?.variantChanges
+    if (!Array.isArray(changes)) {
+      res.status(400).json({ error: 'variantChanges must be an array' })
+      return
+    }
+
+    const variantChanges: VariantChange[] = []
+    const identities = new Set<string>()
+    for (const change of changes) {
+      if (!change || !Number.isSafeInteger(change.occurrence) || change.occurrence < 0 ||
+          typeof change.productName !== 'string' ||
+          typeof change.originalVariant !== 'string' || typeof change.replacementVariant !== 'string' ||
+          !change.replacementVariant.trim() || change.replacementVariant.length > 160 ||
+          change.replacementVariant.trim() === change.originalVariant.trim()) {
+        res.status(400).json({ error: 'Invalid variant change' })
+        return
+      }
+      const { occurrence, productName, originalVariant, replacementVariant } = change
+      const identity = JSON.stringify([productName, originalVariant, occurrence])
+      if (identities.has(identity)) {
+        res.status(400).json({ error: 'Duplicate variant change' })
+        return
+      }
+      identities.add(identity)
+      variantChanges.push({ occurrence, productName, originalVariant, replacementVariant: replacementVariant.trim() })
+    }
+
+    try {
+      const existing = store.get(orderId)
+      const localState: LocalOrderState = {
+        ...(existing ?? { orderId, state: 'pending', imageUrls: [], processedAt: new Date().toISOString() }),
+        variantChanges,
+      }
+      store.set(localState)
+      res.json(localState)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'
       res.status(500).json({ error: message })
@@ -173,7 +223,14 @@ export function createOrderStateRoutes(store: OrderStateStore) {
       return
     }
     try {
-      const existed = store.delete(req.params.orderId)
+      const orderId = req.params.orderId
+      const existing = store.get(orderId)
+      if (existing?.variantChanges?.length) {
+        store.set({ orderId, state: 'pending', imageUrls: [], processedAt: new Date().toISOString(), variantChanges: existing.variantChanges })
+        res.json({ ok: true })
+        return
+      }
+      const existed = store.delete(orderId)
       if (!existed) {
         res.status(404).json({ error: 'Order state not found' })
         return

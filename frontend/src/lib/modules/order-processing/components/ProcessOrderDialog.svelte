@@ -1,28 +1,34 @@
 <script lang="ts">
-  import type { Order } from '$lib/modules/dashboard/data'
+  import { onDestroy, tick } from 'svelte'
+  import { replacementFor, type Order, type VariantChange } from '$lib/modules/dashboard/data'
+  import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
   import type { LocalOrderState, NoStockReason } from '../data'
   import { orderProcessingService } from '../order-processing.service'
 
-  let { order, onClose, onProcessed }: {
+  let { order, variantChanges = [], onClose, onProcessed }: {
     order: Order
+    variantChanges?: VariantChange[]
     onClose: () => void
     onProcessed: (state: LocalOrderState) => void
   } = $props()
 
   type Step = 'choose' | 'with_stock' | 'no_stock'
+  const imageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+  const maxImageBytes = 10 * 1024 * 1024
+
   let step = $state<Step>('choose')
   let noStockReason = $state<NoStockReason | ''>('')
-  let selectedFiles = $state<File[]>([])
-  let previews = $state<string[]>([])
+  let photos = $state<{ file: File; preview: string }[]>([])
   let note = $state('')
   let submitting = $state(false)
   let errorMsg = $state('')
+  let photoError = $state('')
+  let formHeading: HTMLHeadingElement | undefined = $state()
+  let statusButtons: HTMLDivElement | undefined = $state()
 
-  $effect(() => {
-    return () => {
-      for (const url of previews) URL.revokeObjectURL(url)
-    }
-  })
+  const totalQuantity = $derived(order.items.reduce((total, item) => total + item.quantity, 0))
+
+  onDestroy(clearPhotos)
 
   const uploadRequired = $derived(
     step === 'with_stock' || (step === 'no_stock' && noStockReason === 'different_variant')
@@ -31,32 +37,62 @@
   const canSubmit = $derived(
     step !== 'choose' &&
     (step === 'no_stock' ? noStockReason !== '' : true) &&
-    (!uploadRequired || selectedFiles.length > 0) &&
+    (!uploadRequired || photos.length > 0) &&
     !submitting
   )
+
+  async function chooseStatus(status: Exclude<Step, 'choose'>) {
+    step = status
+    await tick()
+    formHeading?.focus({ preventScroll: true })
+    formHeading?.scrollIntoView({ block: 'start' })
+  }
+
+  async function returnToStatus(status: Exclude<Step, 'choose'>) {
+    step = 'choose'
+    noStockReason = ''
+    clearPhotos()
+    note = ''
+    errorMsg = ''
+    photoError = ''
+    await tick()
+    statusButtons?.querySelector<HTMLButtonElement>(`[data-status="${status}"]`)?.focus()
+  }
 
   function addFiles(e: Event) {
     const input = e.target as HTMLInputElement
     if (!input.files) return
-    const newFiles = Array.from(input.files)
-    selectedFiles = [...selectedFiles, ...newFiles]
-    previews = [...previews, ...newFiles.map(f => URL.createObjectURL(f))]
+    const files = Array.from(input.files)
+    const accepted = files.filter(file => imageTypes.includes(file.type) && file.size <= maxImageBytes)
+    photoError = accepted.length < files.length
+      ? 'บางรูปแนบไม่ได้ กรุณาใช้ JPG, PNG, WEBP หรือ GIF ขนาดไม่เกิน 10 MB ต่อรูป'
+      : ''
+    photos = [...photos, ...accepted.map(file => ({ file, preview: URL.createObjectURL(file) }))]
     input.value = ''
   }
 
-  function removeFile(index: number) {
-    URL.revokeObjectURL(previews[index])
-    selectedFiles = selectedFiles.filter((_, i) => i !== index)
-    previews = previews.filter((_, i) => i !== index)
+  function removePhoto(preview: string) {
+    URL.revokeObjectURL(preview)
+    photos = photos.filter(photo => photo.preview !== preview)
+  }
+
+  function clearPhotos() {
+    for (const { preview } of photos) URL.revokeObjectURL(preview)
+    photos = []
+  }
+
+  function closeDialog() {
+    if (!submitting) onClose()
   }
 
   async function submit() {
+    if (!canSubmit) return
     submitting = true
     errorMsg = ''
     try {
       let imageUrls: string[] = []
-      if (selectedFiles.length > 0) {
-        const uploaded = await orderProcessingService.uploadImages(order.orderId, selectedFiles)
+      if (photos.length > 0) {
+        const uploaded = await orderProcessingService.uploadImages(order.orderId, photos.map(({ file }) => file))
         imageUrls = uploaded.imageUrls
       }
 
@@ -82,179 +118,166 @@
 
 <div
   class="fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4"
-  onclick={(e) => { if (e.target === e.currentTarget) onClose() }}
-  onkeydown={(e) => { if (e.key === 'Escape') onClose() }}
+  onclick={(e) => { if (e.target === e.currentTarget) closeDialog() }}
+  onkeydown={(e) => { if (e.key === 'Escape') closeDialog() }}
   role="dialog"
   aria-modal="true"
+  aria-labelledby="process-order-title"
   tabindex={-1}
 >
-  <div class="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl max-h-[90vh] overflow-y-auto">
+  <div class="flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl bg-white sm:max-h-[88dvh] sm:max-w-2xl sm:rounded-2xl">
 
-    <!-- Handle (mobile) -->
-    <div class="flex justify-center pt-3 pb-1 sm:hidden">
-      <div class="w-10 h-1 bg-grey-200 rounded-full"></div>
-    </div>
-
-    <!-- Header -->
-    <div class="flex justify-between items-center px-4 py-3 border-b border-grey-100">
-      <h2 class="text-grey-400 font-bold text-base">รายละเอียดคำสั่งซื้อ</h2>
-      <button class="text-grey-300 hover:text-grey-400 p-1 text-lg" onclick={onClose} aria-label="ปิด">✕</button>
-    </div>
-
-    <!-- Order info -->
-    <div class="px-4 py-3 border-b border-grey-100">
-      <div class="text-xs text-grey-300 mb-2">#{order.orderId} · {order.buyerName || '-'}</div>
-      {#each order.items as item}
-        <div class="flex gap-3 py-2 border-t border-grey-100 first:border-t-0">
-          {#if item.imageUrl}
-            <img src={item.imageUrl} alt={item.productName} class="w-16 h-16 object-cover rounded-lg border border-primary-100 shrink-0" />
-          {:else}
-            <div class="w-16 h-16 bg-primary-50 rounded-lg flex items-center justify-center text-2xl shrink-0">📷</div>
-          {/if}
-          <div class="flex-1 min-w-0">
-            <div class="text-grey-400 text-sm font-medium leading-snug">{item.productName}</div>
-            {#if item.variant}
-              <div class="text-grey-300 text-xs mt-0.5">ตัวเลือก: <span class="text-primary-300 font-medium">{item.variant}</span></div>
-            {/if}
-            <div class="text-primary-400 text-sm font-bold mt-1">x{item.quantity}</div>
+    <header class="shrink-0 space-y-2.5 border-b border-slate-200 bg-white px-4 pt-3 pb-3 sm:px-6 sm:pt-4 [@media(max-height:480px)]:space-y-1.5 [@media(max-height:480px)]:py-2">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <h2 id="process-order-title" class="text-lg font-bold text-slate-950 sm:text-2xl">รายละเอียดคำสั่งซื้อ</h2>
+          <div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-slate-700 [overflow-wrap:anywhere]">
+            <span class="font-semibold tabular-nums">#{order.orderId}</span>
+            <span>ลูกค้า {order.buyerName || '—'}</span>
           </div>
         </div>
-      {/each}
+        <button class="min-h-11 min-w-11 shrink-0 rounded-lg text-lg text-slate-700 hover:bg-slate-100 disabled:opacity-50" onclick={closeDialog} disabled={submitting} aria-label="ปิด">✕</button>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl bg-primary-500 px-3.5 py-2.5 text-white sm:px-5 [@media(max-height:480px)]:py-1.5">
+        <div class="flex flex-wrap items-center gap-x-2">
+          <span class="text-base font-semibold sm:text-lg">{order.items.length > 1 ? 'จำนวนรวมที่ต้องจัด' : 'จำนวนที่ต้องจัด'}</span>
+          {#if order.items.length > 1}
+            <span class="text-sm font-medium">{order.items.length} รายการ</span>
+          {/if}
+        </div>
+        <div class="flex items-baseline gap-1.5">
+          <span class="text-3xl leading-none font-extrabold tabular-nums sm:text-4xl">{totalQuantity}</span>
+          <span class="font-semibold">ชิ้น</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (The scroll region needs keyboard access even when the items contain no controls.) -->
+    <div class="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500" role="region" aria-label="รายการสินค้า" tabindex="0">
+      <div class="px-4 sm:px-6">
+        <div class="divide-y divide-slate-200">
+          {#each order.items as item, index}
+            <OrderItemRow {item} replacement={replacementFor(order.items, index, variantChanges)} emphasizeQuantity />
+          {/each}
+        </div>
+      </div>
+      {#if step !== 'choose'}
+        {@render statusForm()}
+      {/if}
     </div>
 
-    <!-- Action -->
-    <div class="px-4 py-4">
-
-      {#if step === 'choose'}
-        <p class="text-grey-300 text-sm text-center mb-4">เลือกสถานะสินค้า</p>
-        <div class="grid grid-cols-2 gap-3">
+    {#if step === 'choose'}
+      <div class="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 [@media(max-height:480px)]:py-2 sm:[@media(max-height:480px)]:flex sm:[@media(max-height:480px)]:items-center sm:[@media(max-height:480px)]:gap-4" bind:this={statusButtons}>
+        <h3 class="mb-2 text-base font-bold text-slate-900 sm:text-lg sm:[@media(max-height:480px)]:mb-0">เลือกสถานะสินค้า</h3>
+        <div class="grid flex-1 grid-cols-2 gap-3">
           <button
-            class="py-3 rounded-xl border-2 border-success-100 bg-success-50 text-success-200 font-semibold text-sm hover:bg-success-100 transition-colors"
-            onclick={() => step = 'with_stock'}
+            class="min-h-14 rounded-xl border-2 border-emerald-200 bg-emerald-50 px-2 text-lg font-bold text-emerald-900 transition-colors hover:bg-emerald-100 [@media(max-height:480px)]:min-h-11"
+            data-status="with_stock"
+            onclick={() => chooseStatus('with_stock')}
           >มีของ</button>
           <button
-            class="py-3 rounded-xl border-2 border-danger-100 bg-danger-50 text-danger-200 font-semibold text-sm hover:bg-danger-100 transition-colors"
-            onclick={() => step = 'no_stock'}
+            class="min-h-14 rounded-xl border-2 border-red-200 bg-red-50 px-2 text-lg font-bold text-red-900 transition-colors hover:bg-red-100 [@media(max-height:480px)]:min-h-11"
+            data-status="no_stock"
+            onclick={() => chooseStatus('no_stock')}
           >ไม่มีของ</button>
         </div>
-
-      {:else if step === 'with_stock'}
-        <div class="flex items-center gap-2 mb-4">
-          <button class="text-grey-300 text-sm hover:text-grey-400" onclick={() => { step = 'choose'; selectedFiles = []; previews = []; note = '' }} aria-label="กลับ">← กลับ</button>
-          <span class="text-success-200 font-semibold text-sm">มีของ — แนบรูปสินค้า</span>
+      </div>
+    {:else}
+      <div class="shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6 [@media(max-height:480px)]:py-2">
+        {#if errorMsg}
+          <p class="mb-2 text-sm text-red-800" role="alert">{errorMsg}</p>
+        {/if}
+        <div class="flex items-center justify-between gap-3">
+          <p class="text-sm font-medium tabular-nums text-slate-700" aria-live="polite">แนบแล้ว {photos.length} รูป</p>
+          <button
+            type="button"
+            class="min-h-11 min-w-32 rounded-lg bg-primary-500 px-4 py-2 text-sm font-semibold text-white transition-[filter] enabled:hover:brightness-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500"
+            disabled={!canSubmit}
+            onclick={submit}
+          >
+            {submitting ? 'กำลังบันทึก...' : 'ยืนยัน'}
+          </button>
         </div>
-        <!-- Mobile: camera + file picker -->
-        <div class="grid grid-cols-2 gap-3 sm:hidden">
-          <label class="flex flex-col items-center justify-center gap-1.5 border-2 border-primary-200 bg-primary-50 rounded-xl p-4 cursor-pointer hover:bg-primary-100 transition-colors">
-            <input type="file" accept="image/*" capture="environment" class="hidden" onchange={addFiles} aria-label="ถ่ายรูป" />
-            <span class="text-2xl">📸</span>
-            <span class="text-primary-400 text-xs font-semibold">ถ่ายรูป</span>
-          </label>
-          <label class="flex flex-col items-center justify-center gap-1.5 border-2 border-dashed border-primary-200 rounded-xl p-4 cursor-pointer hover:bg-primary-50 transition-colors">
-            <input type="file" accept="image/*" multiple class="hidden" onchange={addFiles} aria-label="เลือกไฟล์" />
-            <span class="text-2xl">📁</span>
-            <span class="text-grey-300 text-xs font-semibold">เลือกไฟล์</span>
-          </label>
-        </div>
-        <!-- Desktop: original upload area -->
-        <label for="upload-with-stock" class="hidden sm:block border-2 border-dashed border-primary-200 rounded-xl p-4 text-center cursor-pointer hover:bg-primary-50 transition-colors">
-          <input id="upload-with-stock" type="file" accept="image/*" multiple class="hidden" onchange={addFiles} aria-label="อัพโหลดรูปสินค้า" />
-          <div class="text-grey-300 text-sm">กดเพื่อเลือกรูป (ได้หลายใบ)</div>
-          <div class="text-primary-400 text-xs mt-1">* จำเป็นต้องแนบอย่างน้อย 1 รูป</div>
-        </label>
-
-      {:else if step === 'no_stock'}
-        <div class="flex items-center gap-2 mb-4">
-          <button class="text-grey-300 text-sm hover:text-grey-400" onclick={() => { step = 'choose'; noStockReason = ''; selectedFiles = []; previews = []; note = '' }} aria-label="กลับ">← กลับ</button>
-          <span class="text-danger-200 font-semibold text-sm">ไม่มีของ — ระบุสาเหตุ</span>
-        </div>
-        <select
-          class="w-full border border-grey-200 rounded-lg px-3 py-2 text-sm text-grey-400 mb-4 focus:outline-none focus:border-primary-300"
-          bind:value={noStockReason}
-        >
-          <option value="">เลือกสาเหตุ</option>
-          <option value="out_of_stock">สินค้าหมด</option>
-          <option value="different_variant">มีสินค้า (สี/ไซซ์/ขนาด) อื่น แต่แบบเดียวกัน</option>
-        </select>
-
-        <!-- Mobile: camera + file picker -->
-        <div class="grid grid-cols-2 gap-3 sm:hidden">
-          <label class="flex flex-col items-center justify-center gap-1.5 border-2 rounded-xl p-4 cursor-pointer transition-colors
-            {noStockReason === 'different_variant' ? 'border-danger-200 bg-danger-50 hover:bg-danger-100' : 'border-grey-200 bg-grey-50 hover:bg-grey-100'}">
-            <input type="file" accept="image/*" capture="environment" class="hidden" onchange={addFiles} aria-label="ถ่ายรูป" />
-            <span class="text-2xl">📸</span>
-            <span class="text-xs font-semibold {noStockReason === 'different_variant' ? 'text-danger-200' : 'text-grey-300'}">ถ่ายรูป</span>
-          </label>
-          <label class="flex flex-col items-center justify-center gap-1.5 border-2 border-dashed rounded-xl p-4 cursor-pointer transition-colors
-            {noStockReason === 'different_variant' ? 'border-danger-200 hover:bg-danger-50' : 'border-grey-200 hover:bg-grey-50'}">
-            <input type="file" accept="image/*" multiple class="hidden" onchange={addFiles} aria-label="เลือกไฟล์" />
-            <span class="text-2xl">📁</span>
-            <span class="text-xs font-semibold {noStockReason === 'different_variant' ? 'text-danger-200' : 'text-grey-300'}">เลือกไฟล์</span>
-          </label>
-        </div>
-        <!-- Desktop: original upload area -->
-        <label for="upload-no-stock" class="hidden sm:block border-2 border-dashed rounded-xl p-4 text-center cursor-pointer transition-colors
-          {noStockReason === 'different_variant' ? 'border-danger-200 hover:bg-danger-50' : 'border-grey-200 hover:bg-grey-50'}">
-          <input id="upload-no-stock" type="file" accept="image/*" multiple class="hidden" onchange={addFiles} aria-label="อัพโหลดรูปประกอบ" />
-          <div class="text-grey-300 text-sm">กดเพื่อแนบรูป</div>
-          <div class="text-xs mt-1 {noStockReason === 'different_variant' ? 'text-danger-200' : 'text-grey-200'}">
-            {noStockReason === 'different_variant' ? '* จำเป็นต้องแนบรูป' : 'ไม่บังคับ'}
-          </div>
-        </label>
-      {/if}
-
-      <!-- Previews -->
-      {#if previews.length > 0}
-        <div class="mt-3 grid grid-cols-3 gap-2">
-          {#each previews as preview, i}
-            <div class="relative">
-              <img src={preview} alt="รูปสินค้าที่อัพโหลด {i + 1}" class="w-full aspect-square object-cover rounded-lg border border-grey-100" />
-              <button
-                class="absolute top-1 right-1 bg-black/50 text-white rounded-full w-5 h-5 text-xs flex items-center justify-center leading-none"
-                onclick={() => removeFile(i)}
-              >✕</button>
-            </div>
-          {/each}
-          {#if step !== 'choose'}
-            <label class="aspect-square border-2 border-dashed border-grey-200 rounded-lg flex items-center justify-center cursor-pointer hover:bg-grey-50" aria-label="เพิ่มรูป">
-              <input type="file" accept="image/*" multiple class="hidden" onchange={addFiles} aria-label="เพิ่มรูป" />
-              <span class="text-grey-300 text-2xl">+</span>
-            </label>
-          {/if}
-        </div>
-      {/if}
-
-      <!-- Note -->
-      {#if step !== 'choose'}
-        <div class="mt-4">
-          <label for="order-note" class="block text-grey-300 text-xs mb-1.5">โน้ต (ไม่บังคับ)</label>
-          <textarea
-            id="order-note"
-            class="w-full border border-grey-200 rounded-lg px-3 py-2 text-base text-grey-400 resize-none focus:outline-none focus:border-primary-300"
-            rows={2}
-            placeholder="เพิ่มข้อความสำหรับออเดอร์นี้..."
-            bind:value={note}
-          ></textarea>
-        </div>
-      {/if}
-
-      <!-- Error -->
-      {#if errorMsg}
-        <div class="mt-3 p-3 bg-danger-50 text-danger-200 text-sm rounded-lg">{errorMsg}</div>
-      {/if}
-
-      <!-- Submit -->
-      {#if step !== 'choose'}
-        <button
-          class="mt-4 w-full py-3 rounded-xl font-semibold text-sm transition-colors
-            {canSubmit ? 'bg-primary-400 hover:bg-primary-500 text-white' : 'bg-grey-100 text-grey-300 cursor-not-allowed'}"
-          disabled={!canSubmit}
-          onclick={submit}
-        >
-          {submitting ? 'กำลังบันทึก...' : 'ยืนยัน'}
-        </button>
-      {/if}
-    </div>
-
+      </div>
+    {/if}
   </div>
 </div>
+
+{#snippet statusForm()}
+  <section class="border-t border-slate-200 bg-slate-50 px-4 py-4 sm:px-6" aria-labelledby="order-status-form-title">
+    <div class="mb-3 flex items-center gap-3">
+      <button
+        type="button"
+        class="min-h-11 shrink-0 rounded-lg px-2 text-sm font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+        onclick={() => returnToStatus(step === 'with_stock' ? 'with_stock' : 'no_stock')}
+        disabled={submitting}
+        aria-label="กลับ"
+      >← กลับ</button>
+      <h3 id="order-status-form-title" class="scroll-mt-4 text-base font-semibold text-slate-950" tabindex="-1" bind:this={formHeading}>
+        {step === 'with_stock' ? 'มีของ — แนบรูปสินค้า' : 'ไม่มีของ — ระบุสาเหตุ'}
+      </h3>
+    </div>
+
+    {#if step === 'no_stock'}
+      <label for="order-no-stock-reason" class="mb-1.5 block text-sm font-medium text-slate-700">สาเหตุ</label>
+      <select
+        id="order-no-stock-reason"
+        class="mb-4 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900"
+        bind:value={noStockReason}
+        disabled={submitting}
+      >
+        <option value="">เลือกสาเหตุ</option>
+        <option value="out_of_stock">สินค้าหมด</option>
+        <option value="different_variant">มีสินค้า (สี/ไซซ์/ขนาด) อื่น แต่แบบเดียวกัน</option>
+      </select>
+    {/if}
+
+    <p id="order-photo-requirement" class="mb-2 text-sm text-slate-700">
+      {uploadRequired ? 'แนบรูปสินค้าอย่างน้อย 1 รูป' : 'แนบรูปประกอบได้ (ไม่บังคับ)'}
+    </p>
+    <div class="grid grid-cols-2 gap-2 sm:gap-3">
+      <label class="relative flex min-h-12 min-w-0 items-center justify-center gap-2 rounded-xl border border-primary-200 bg-primary-50 px-2 py-2 text-center text-sm font-semibold text-rose-800 hover:bg-primary-100 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary-500">
+        <input type="file" accept="image/*" capture="environment" class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="ถ่ายรูป" aria-describedby="order-photo-requirement" disabled={submitting} onchange={addFiles} />
+        <span class="material-icons-outlined md-18 shrink-0" aria-hidden="true">photo_camera</span>
+        ถ่ายรูป
+      </label>
+      <label class="relative flex min-h-12 min-w-0 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-2 py-2 text-center text-sm font-semibold text-slate-800 hover:bg-slate-100 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-primary-500">
+        <input type="file" accept={imageTypes.join(',')} multiple class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default" aria-label="เลือกรูปจากเครื่อง" aria-describedby="order-photo-requirement" disabled={submitting} onchange={addFiles} />
+        <span class="material-icons-outlined md-18 shrink-0" aria-hidden="true">photo_library</span>
+        เลือกรูปจากเครื่อง
+      </label>
+    </div>
+    {#if photoError}
+      <p class="mt-2 text-sm text-red-800" role="alert">{photoError}</p>
+    {/if}
+
+    {#if photos.length > 0}
+      <ul class="mt-3 flex flex-wrap gap-2" aria-label="รูปที่แนบ">
+        {#each photos as { preview }, i (preview)}
+          <li class="relative size-16 sm:size-20">
+            <img src={preview} alt="รูปที่แนบ {i + 1}" class="size-full rounded-lg border border-slate-200 object-cover" decoding="async" />
+            <button
+              type="button"
+              class="absolute top-0 right-0 flex size-11 items-start justify-end rounded-lg p-1 text-white focus-visible:outline-2 focus-visible:outline-primary-500 disabled:opacity-50"
+              aria-label="ลบรูปที่ {i + 1}"
+              onclick={() => removePhoto(preview)}
+              disabled={submitting}
+            ><span class="flex size-6 items-center justify-center rounded-full bg-slate-950/80 text-sm" aria-hidden="true">✕</span></button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    <div class="mt-4">
+      <label for="order-note" class="mb-1.5 block text-sm font-medium text-slate-700">โน้ต (ไม่บังคับ)</label>
+      <textarea
+        id="order-note"
+        class="w-full resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900"
+        rows={2}
+        placeholder="เพิ่มข้อความสำหรับออเดอร์นี้..."
+        bind:value={note}
+        disabled={submitting}
+      ></textarea>
+    </div>
+  </section>
+{/snippet}

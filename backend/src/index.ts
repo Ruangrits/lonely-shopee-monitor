@@ -1,6 +1,6 @@
+import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
-import dotenv from 'dotenv'
 import path from 'path'
 
 
@@ -17,8 +17,6 @@ import { createOrderRoutes } from './routes/order.routes.js'
 import { createSettingsRoutes } from './routes/settings.routes.js'
 import { OrderStateStore } from './infrastructure/order-state.store.js'
 import { createOrderStateRoutes, createUploadRoutes, IMAGE_BASE } from './routes/order-state.routes.js'
-
-dotenv.config()
 
 // --- Data directory (configurable via .env) ---
 const dataDir = path.resolve(process.env.DATA_DIR || './data')

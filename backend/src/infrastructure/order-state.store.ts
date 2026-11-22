@@ -8,6 +8,14 @@ export interface LocalOrderState {
   imageUrls: string[]
   note?: string
   processedAt: string
+  variantChanges?: VariantChange[]
+}
+
+export interface VariantChange {
+  occurrence: number
+  productName: string
+  originalVariant: string
+  replacementVariant: string
 }
 
 export class OrderStateStore {
@@ -43,6 +51,10 @@ export class OrderStateStore {
 
   getAll(): LocalOrderState[] {
     return [...this.states.values()]
+  }
+
+  get(orderId: string): LocalOrderState | undefined {
+    return this.states.get(orderId)
   }
 
   set(state: LocalOrderState): void {

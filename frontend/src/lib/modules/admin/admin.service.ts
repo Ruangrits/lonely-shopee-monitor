@@ -17,6 +17,15 @@ type StatePayload = {
 }
 
 export const adminService = {
+  async updateVariants(orderId: string, variantChanges: NonNullable<LocalOrderState['variantChanges']>): Promise<void> {
+    const response = await fetch(`${API_BASE}/api/order-states/${encodeURIComponent(orderId)}/variants`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variantChanges }),
+    })
+    if (!response.ok) throw new Error('Variant update failed')
+  },
+
   /** Create a new state entry (POST) — used when order has no localState yet */
   createOrderState(orderId: string, payload: StatePayload): Future<unknown, LocalOrderState> {
     return client.post(`/api/order-states/${orderId}`)

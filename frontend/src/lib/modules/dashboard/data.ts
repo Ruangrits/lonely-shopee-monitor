@@ -1,8 +1,31 @@
 export interface OrderItem {
 	productName: string
 	variant: string
+	variantOptions?: Array<{ label: string; value: string }>
 	quantity: number
 	imageUrl: string
+}
+
+export interface VariantChange {
+	occurrence: number
+	productName: string
+	originalVariant: string
+	replacementVariant: string
+}
+
+export function variantIdentity(items: OrderItem[], index: number): Omit<VariantChange, 'replacementVariant'> {
+	const { productName, variant: originalVariant } = items[index]
+	const occurrence = items.slice(0, index).filter(item =>
+		item.productName === productName && item.variant === originalVariant
+	).length
+	return { productName, originalVariant, occurrence }
+}
+
+export function replacementFor(items: OrderItem[], index: number, changes: VariantChange[]): string | undefined {
+	if (!changes.length) return undefined
+	const { productName, originalVariant, occurrence } = variantIdentity(items, index)
+	return changes.find(change => change.occurrence === occurrence &&
+		change.productName === productName && change.originalVariant === originalVariant)?.replacementVariant
 }
 
 export type Platform = 'shopee' | 'lazada' | 'tiktok'

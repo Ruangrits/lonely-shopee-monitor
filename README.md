@@ -75,6 +75,8 @@ cd backend
 npm run dev
 ```
 
+รูปที่แนบตอนจัดออเดอร์เก็บใน `IMAGE_DIR` ของ `backend/.env` ค่าเริ่มต้นคือ `/Volumes/public/lonely-monitor/image-verify` ส่วน `DATA_DIR` ใช้เก็บ browser profile และสถานะออเดอร์
+
 **Terminal 2 — Frontend:**
 ```bash
 cd frontend
@@ -98,6 +100,8 @@ cp .env.example .env
 
 docker compose up -d --build
 ```
+
+Docker จะใช้โฟลเดอร์รูปจาก `NAS_IMAGE_DIR` ใน `.env` บน Docker host ค่าเริ่มต้นคือ `/Volumes/public/lonely-monitor/image-verify` ถ้ารัน Docker บน NAS โดยตรง ให้ใช้พาธจริงบน NAS และให้โฟลเดอร์นั้นมีอยู่ก่อนรัน Compose
 
 | Service | URL | Description |
 |---------|-----|-------------|
