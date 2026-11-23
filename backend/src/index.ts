@@ -6,15 +6,20 @@ import path from 'path'
 
 import { ShopeeAuthGateway } from './infrastructure/shopee/shopee-auth.gateway.js'
 import { ShopeeApiGateway } from './infrastructure/shopee/shopee-api.gateway.js'
+import { ShopeeShippingLabelGateway } from './infrastructure/shopee/shopee-shipping-label.gateway.js'
 import { IntervalScheduler } from './infrastructure/interval-scheduler.js'
+import { ShippingLabelRenderer } from './infrastructure/shipping-label/shipping-label-renderer.js'
+import { ShippingLabelStore } from './infrastructure/shipping-label/shipping-label.store.js'
 
 import { CheckAuthUseCase } from './usecases/check-auth.usecase.js'
 import { FetchOrdersUseCase } from './usecases/fetch-orders.usecase.js'
 import { ManagePollingUseCase } from './usecases/manage-polling.usecase.js'
+import { ManageShippingLabelsUseCase } from './usecases/manage-shipping-labels.usecase.js'
 
 import { createAuthRoutes } from './routes/auth.routes.js'
 import { createOrderRoutes } from './routes/order.routes.js'
 import { createSettingsRoutes } from './routes/settings.routes.js'
+import { createShippingLabelRoutes } from './routes/shipping-label.routes.js'
 import { OrderStateStore } from './infrastructure/order-state.store.js'
 import { ProductUnitStore } from './infrastructure/product-unit.store.js'
 import { createOrderStateRoutes, createUploadRoutes, IMAGE_BASE } from './routes/order-state.routes.js'
@@ -53,14 +58,17 @@ const accounts = [
 const checkAuthList: CheckAuthUseCase[] = []
 const fetchOrdersList: FetchOrdersUseCase[] = []
 const authGateways: ShopeeAuthGateway[] = []
+const shippingAccounts: ConstructorParameters<typeof ManageShippingLabelsUseCase>[0] = new Map()
 
 for (const account of accounts) {
   const auth = new ShopeeAuthGateway(account.profileDir)
   const api = new ShopeeApiGateway(auth, account.id, account.name)
 
   checkAuthList.push(new CheckAuthUseCase(auth, account.username, account.password))
-  fetchOrdersList.push(new FetchOrdersUseCase(api))
+  const orders = new FetchOrdersUseCase(api)
+  fetchOrdersList.push(orders)
   authGateways.push(auth)
+  shippingAccounts.set(account.id, { name: account.name, orders: api, latest: orders, labels: new ShopeeShippingLabelGateway(auth) })
 }
 
 // --- Shared ---
@@ -87,6 +95,9 @@ app.use('/api/orders', createOrderRoutes(fetchOrdersList, productUnits))
 app.use('/api/settings', createSettingsRoutes(managePolling))
 app.use('/api/order-states', createOrderStateRoutes(orderStateStore))
 app.use('/api/uploads', createUploadRoutes())
+app.use('/api/shipping-labels', createShippingLabelRoutes(new ManageShippingLabelsUseCase(
+  shippingAccounts, new ShippingLabelStore(path.join(dataDir, 'shipping-labels')), new ShippingLabelRenderer(),
+)))
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' })

@@ -1,4 +1,5 @@
 export interface OrderItem {
+  productId?: string
   productName: string
   variant: string
   variantOptions?: Array<{ label: string; value: string }>
@@ -13,6 +14,17 @@ export interface Order {
   orderTime: string
   items: OrderItem[]
   status: string
+  shipping?: OrderShipping
+}
+
+export type ShippingCarrier = 'spx' | 'flash' | 'express'
+
+export interface OrderShipping {
+  carrier: ShippingCarrier
+  arranged: boolean
+  packageNumber?: string
+  multiplePackages: boolean
+  pickupOnly: boolean
 }
 
 export interface OrderSummary {

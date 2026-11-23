@@ -3,11 +3,13 @@
   import { shopeeOrderService } from '$lib/core/services/shopee-order-service'
   import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
   import { adminService } from './admin.service'
+  import { shippingLabelService } from './shipping-label.service'
   import type { Order } from '$lib/modules/dashboard/data'
   import type { LocalOrderState } from '$lib/modules/order-processing/data'
   import OrderCard from '$lib/modules/dashboard/components/OrderCard.svelte'
   import AdminTabFilter from './components/AdminTabFilter.svelte'
   import AdminActionSheet from './components/AdminActionSheet.svelte'
+  import ShippingLabelDialog from './components/ShippingLabelDialog.svelte'
 
   interface OrderEntry { order: Order; localState: LocalOrderState | null }
 
@@ -17,8 +19,10 @@
 
   let shopeeOrders = $state<Order[]>([])
   let localStates = $state<LocalOrderState[]>([])
+  let archivedOrders = $state<Order[]>([])
   let activeTab = $state<'pending' | 'with_stock' | 'no_stock' | 'admin_completed'>('pending')
   let selectedEntry = $state<OrderEntry | null>(null)
+  let labelEntry = $state<OrderEntry | null>(null)
   let syncing = $state(false)
   let cleaning = $state(false)
   let lastSyncedAt = $state('')
@@ -28,6 +32,7 @@
   let syncInterval: ReturnType<typeof setInterval> | null = null
 
   const stateMap = $derived(new Map(localStates.map(s => [s.orderId, s])))
+  const orderKey = (order: Order) => `${order.accountId ?? ''}/${order.orderId}`
 
   const pendingOrders = $derived(
     shopeeOrders
@@ -49,17 +54,21 @@
     })
   )
 
-  const adminCompletedOrders = $derived(
-    localStates
-      .filter(ls => ls.state === 'admin_completed')
-      .map(ls => {
-        const found = shopeeOrders.find(o => o.orderId === ls.orderId)
-        const order: Order = found
-          ? { ...found, status: 'เสร็จสิ้น' }
-          : { orderId: ls.orderId, buyerName: '', orderTime: ls.processedAt, items: [], status: 'เสร็จสิ้น' }
-        return { order, localState: ls }
-      })
-  )
+  const adminCompletedOrders = $derived.by(() => {
+    const current = new Map(shopeeOrders.map(order => [orderKey(order), order]))
+    const archived = archivedOrders.filter(order => !current.has(orderKey(order)))
+    const fromLocalState = localStates.filter(ls => ls.state === 'admin_completed').map(ls => {
+      const found = shopeeOrders.find(o => o.orderId === ls.orderId) ?? archived.find(o => o.orderId === ls.orderId)
+      const order: Order = found
+        ? { ...found, status: 'เสร็จสิ้น' }
+        : { orderId: ls.orderId, buyerName: '', orderTime: ls.processedAt, items: [], status: 'เสร็จสิ้น' }
+      return { order, localState: ls }
+    })
+    const included = new Set(fromLocalState.map(entry => orderKey(entry.order)))
+    return [...fromLocalState, ...archived.flatMap(order => included.has(orderKey(order)) ? [] : [{
+      order: { ...order, status: 'เสร็จสิ้น' }, localState: stateMap.get(order.orderId) ?? null,
+    }])]
+  })
 
   const displayedOrders = $derived(
     activeTab === 'pending' ? pendingOrders
@@ -74,6 +83,20 @@
     toastTimer = setTimeout(() => { toastMsg = '' }, 3000)
   }
 
+  async function updateArchive() {
+    const orders = await shippingLabelService.list().catch(() => undefined)
+    if (orders) archivedOrders = orders
+  }
+
+  function labelChanged(order: Order, hasPdf: boolean) {
+    if (hasPdf) {
+      shopeeOrders = shopeeOrders.map(current => orderKey(current) === orderKey(order) && current.shipping
+        ? { ...current, shipping: { ...current.shipping, arranged: true }, status: 'ดำเนินการแล้ว' }
+        : current)
+    }
+    void updateArchive()
+  }
+
   async function sync() {
     if (syncing) return
     syncing = true
@@ -85,13 +108,14 @@
       // Load local order states in parallel (fast)
       const statesPromise = orderProcessingService.getOrderStates().promise
 
-      const [ordersResult, statesResult] = await Promise.all([refreshPromise, statesPromise])
+      const [ordersResult, statesResult] = await Promise.all([refreshPromise, statesPromise, updateArchive()])
 
       if (ordersResult.isRight) {
         const data = ordersResult.getRight()
-        shopeeOrders = (data.accounts ?? []).flatMap(acc =>
+        const orders = (data.accounts ?? []).flatMap(acc =>
           acc.toShipOrders.map(o => ({ ...o, accountId: acc.accountId, accountName: acc.accountName, platform: acc.platform }))
         )
+        shopeeOrders = [...new Map(orders.map(order => [orderKey(order), order])).values()]
         console.log('[Admin] refreshOrders OK — orders:', shopeeOrders.length)
       } else {
         console.warn('[Admin] refreshOrders failed (Left)', ordersResult)
@@ -239,7 +263,7 @@
         <div class="text-sm">ไม่มีรายการ</div>
       </div>
     {:else}
-      {#each displayedOrders as entry (entry.order.orderId)}
+      {#each displayedOrders as entry (orderKey(entry.order))}
         <button
           class="w-full text-left hover:opacity-90 transition-opacity focus:outline-none focus:ring-2 focus:ring-primary-300 rounded-xl flex flex-col gap-1.5"
           onclick={() => selectedEntry = entry}
@@ -286,7 +310,13 @@
     localState={selectedEntry.localState}
     onClose={() => selectedEntry = null}
     onUpdated={() => { selectedEntry = null; sync() }}
+    onLabel={() => { labelEntry = selectedEntry; selectedEntry = null }}
   />
+{/if}
+{#if labelEntry}
+  {@const currentLabelEntry = labelEntry}
+  <ShippingLabelDialog order={labelEntry.order} localState={labelEntry.localState}
+    onClose={() => labelEntry = null} onChanged={(hasPdf) => labelChanged(currentLabelEntry.order, hasPdf)} />
 {/if}
 
 {/if}

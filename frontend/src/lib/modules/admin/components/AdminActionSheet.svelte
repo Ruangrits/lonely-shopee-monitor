@@ -1,21 +1,23 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { replacementFor, variantIdentity, type Order, type VariantChange } from '$lib/modules/dashboard/data'
   import type { LocalOrderState, NoStockReason } from '$lib/modules/order-processing/data'
   import { adminService } from '../admin.service'
   import AdminImageManagerDialog from './AdminImageManagerDialog.svelte'
 
-  let { order, localState, onClose, onUpdated }: {
+  let { order, localState, onClose, onUpdated, onLabel }: {
     order: Order
     localState: LocalOrderState | null
     onClose: () => void
     onUpdated: () => void
+    onLabel: () => void
   } = $props()
 
   type SheetMode = 'main' | 'change_status' | 'move_to_pending' | 'add_note' | 'edit_variants' | 'edit_units'
   let mode = $state<SheetMode>('main')
   let newState = $state<'with_stock' | 'no_stock'>('with_stock')
   let newReason = $state<NoStockReason | ''>('')
-  let newNote = $state(localState?.note ?? '')
+  let newNote = $state(untrack(() => localState?.note ?? ''))
   let pendingNote = $state('')
   let submitting = $state(false)
   let errorMsg = $state('')
@@ -229,6 +231,11 @@
 
       {#if mode === 'main'}
         <div class="flex flex-col gap-2">
+
+          {#if order.accountId && order.shipping}
+            <button type="button" class="min-h-11 rounded-xl border border-primary-300 bg-primary-50 px-4 py-3 text-left text-sm font-semibold text-slate-950 hover:bg-primary-100"
+              disabled={submitting} onclick={onLabel}>ใบปะหน้าพัสดุ</button>
+          {/if}
 
           {#if order.items.length > 0 && orderState !== 'admin_completed'}
             <button

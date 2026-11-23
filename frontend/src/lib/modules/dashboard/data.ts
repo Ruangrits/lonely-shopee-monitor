@@ -1,4 +1,5 @@
 export interface OrderItem {
+	productId?: string
 	productName: string
 	variant: string
 	variantOptions?: Array<{ label: string; value: string }>
@@ -39,6 +40,7 @@ export function replacementFor(items: OrderItem[], index: number, changes: Varia
 }
 
 export type Platform = 'shopee' | 'lazada' | 'tiktok'
+export type ShippingCarrier = 'spx' | 'flash' | 'express'
 
 export interface Order {
 	orderId: string
@@ -49,6 +51,7 @@ export interface Order {
 	accountId?: string
 	accountName?: string
 	platform?: Platform
+	shipping?: { carrier: ShippingCarrier; arranged: boolean }
 }
 
 export interface OrderSummary {

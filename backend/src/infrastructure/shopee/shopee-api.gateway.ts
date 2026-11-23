@@ -1,5 +1,5 @@
 import type { OrderGateway } from '../../domain/ports.js'
-import type { ScrapeResult, Order, OrderItem, OrderSummary } from '../../domain/entities.js'
+import type { ScrapeResult, Order, OrderItem, OrderSummary, ShippingCarrier } from '../../domain/entities.js'
 import { EMPTY_RESULT, Platform } from '../../domain/entities.js'
 import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
 
@@ -12,6 +12,12 @@ type ApiResponse = { code: number; data: any; message?: string }
 
 const COLOR_VALUE = /^(?:(?:สี\s*)?(?:ขาว|ดำ|แดง|ฟ้า|น้ำเงิน|กรม(?:ท่า)?|เขียว|เหลือง|ส้ม|ชมพู|ม่วง|น้ำตาล|เทา|ครีม|เบจ|โอรส|ทอง)(?:อ่อน|เข้ม|พาสเทล)?|black|white|red|blue|navy|green|yellow|orange|pink|purple|brown|gr[ae]y|cream|beige)$/iu
 const LETTER_SIZE = /^(?:[2-9]?X[SL]|X{2,3}[SL]|S|M|L)$/i
+
+function shippingCarrier(names: string): ShippingCarrier | undefined {
+  if (/express delivery|shp\s*food/i.test(names)) return 'express'
+  if (/\bflash\b/i.test(names)) return 'flash'
+  if (/\bspx\b|shopee express/i.test(names)) return 'spx'
+}
 
 function parseVariantOptions(variant: string): OrderItem['variantOptions'] {
   const parts = variant.split(/[,，]/u).map(value => value.trim())
@@ -159,7 +165,7 @@ export class ShopeeApiGateway implements OrderGateway {
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private parseCards(cardList: any[]): Order[] {
+  private parseCards(cardList: any[], arranged: boolean): Order[] {
     const orders: Order[] = []
 
     for (const rawCard of cardList) {
@@ -172,7 +178,10 @@ export class ShopeeApiGateway implements OrderGateway {
 
       const orderId: string = card.card_header?.order_sn || ''
       const buyerName: string = card.card_header?.buyer_info?.username || ''
-      const cardStatus: string = card.status_info?.status || ''
+      if (!orderId) continue
+      const fulfilment = card.fulfilment_info
+      const packageInfo = card.package_ext_info
+      const carrier = shippingCarrier(`${fulfilment?.fulfilment_channel_name ?? ''} ${fulfilment?.masked_channel_name ?? ''}`)
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let itemInfoLists: any[] = []
@@ -204,6 +213,7 @@ export class ShopeeApiGateway implements OrderGateway {
           }
           
           items.push({
+            productId: item.inner_item_ext_info?.item_id == null ? undefined : String(item.inner_item_ext_info.item_id),
             productName: item.name || '',
             variant: variant,
             variantOptions: parseVariantOptions(variant),
@@ -213,7 +223,16 @@ export class ShopeeApiGateway implements OrderGateway {
         }
       }
 
-      orders.push({ orderId, buyerName, orderTime: this.parseOrderTime(orderId), items, status: cardStatus })
+      orders.push({
+        orderId, buyerName, orderTime: this.parseOrderTime(orderId), items,
+        status: arranged ? 'ดำเนินการแล้ว' : 'ยังไม่ดำเนินการ',
+        shipping: carrier && {
+          carrier, arranged,
+          packageNumber: packageInfo?.package_number || undefined,
+          multiplePackages: (card.package_list?.length ?? 0) > 1,
+          pickupOnly: packageInfo?.is_pickup_only === true,
+        },
+      })
     }
 
     return orders
@@ -278,11 +297,8 @@ export class ShopeeApiGateway implements OrderGateway {
     ])
 
     // 4) Parse into orders
-    const unprocessedOrders = this.parseCards(unprocessedCards)
-    const processedOrders = this.parseCards(processedCards)
-
-    for (const o of unprocessedOrders) o.status = 'ยังไม่ดำเนินการ'
-    for (const o of processedOrders) o.status = 'ดำเนินการแล้ว'
+    const unprocessedOrders = this.parseCards(unprocessedCards, false)
+    const processedOrders = this.parseCards(processedCards, true)
 
     const toShipOrders = [...unprocessedOrders, ...processedOrders]
 

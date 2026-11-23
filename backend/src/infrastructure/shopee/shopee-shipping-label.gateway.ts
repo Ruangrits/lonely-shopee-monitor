@@ -1,0 +1,273 @@
+import type { Locator, Page, Response } from 'playwright'
+import type { OrderShipping } from '../../domain/entities.js'
+import { ShippingLabelError, type PickupOption, type PickupSelection } from '../../domain/shipping-label.js'
+import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
+
+const sellerCentre = 'https://seller.shopee.co.th'
+const printLabel = 'พิมพ์ใบปะหน้าพัสดุ'
+const confirm = 'ยืนยัน'
+const datePattern = /^\d{2}[-/]\d{2}[-/]\d{4}(?:\s+\S+)?$/u
+const timePattern = /^\d{2}:\d{2}\s*[-–]\s*\d{2}:\d{2}$/u
+const controlTimeout = 7000
+const pdfFrameSelector = 'iframe[type="application/pdf"][src^="blob:"]'
+
+function button(page: Page | Locator, label: string) {
+  return page.getByRole('button', { name: label, exact: true }).or(page.getByRole('link', { name: label, exact: true }))
+}
+
+async function exactAction(scope: Page | Locator, label: string) {
+  const semantic = button(scope, label).filter({ visible: true })
+  return await semantic.count() ? semantic : scope.getByText(label, { exact: true }).filter({ visible: true })
+}
+
+function containingAction(anchor: Locator, label: string) {
+  return anchor.locator('xpath=ancestor::*[.//*[normalize-space(.)=' + JSON.stringify(label) + ']][1]')
+}
+
+function orderPattern(orderId: string) {
+  if (!/^[a-z0-9]+$/i.test(orderId)) throw new ShippingLabelError('เลขคำสั่งซื้อไม่ถูกต้อง', 400)
+  return new RegExp(`(?:^#?|หมายเลขคำสั่งซื้อ\\s*[:#]?\\s*)${orderId}$`, 'i')
+}
+
+async function browserStep<T>(message: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    if (error instanceof ShippingLabelError) throw error
+    throw new ShippingLabelError(message, 502)
+  }
+}
+
+async function orderAction(page: Page, orderId: string, label: string): Promise<Locator> {
+  const match = page.getByText(new RegExp(`\\b${orderId}\\b`, 'i')).filter({ visible: true })
+  const otherOrder = new RegExp(`หมายเลขคำสั่งซื้อ\\s*[:#]?\\s*(?!${orderId}\\b)[a-z0-9]{10,25}\\b`, 'i')
+  const matchingOrder = containingAction(match, label).filter({ hasNotText: otherOrder, visible: true })
+  if (await matchingOrder.count() !== 1) {
+    throw new ShippingLabelError('ไม่พบปุ่มสำหรับออเดอร์นี้ใน Shopee')
+  }
+  const action = await exactAction(matchingOrder, label)
+  if (await action.count() !== 1) throw new ShippingLabelError('ปุ่มของออเดอร์นี้ใน Shopee ไม่ชัดเจน')
+  return action
+}
+
+async function optionsFor(page: Page, form: Locator, pattern: RegExp, read: (choices: string[]) => Promise<void>) {
+  const field = form.getByText(pattern).filter({ visible: true })
+  if (await field.count() !== 1) throw new ShippingLabelError('เปิดตัวเลือกวันหรือเวลานัดรับจาก Shopee ไม่ได้')
+  const current = (await field.innerText()).trim()
+  await field.click({ timeout: controlTimeout })
+  const menu = page.getByRole('option').filter({ hasText: pattern, visible: true })
+  const values = await menu.count() ? menu : page.getByText(pattern).filter({ visible: true })
+  const choices = [...new Set((await values.allInnerTexts()).map(value => value.trim()))]
+  if (!choices.length) throw new ShippingLabelError('Shopee ยังไม่มีตัวเลือกนัดรับ')
+  await read(choices)
+  return current
+}
+
+async function selectOption(page: Page, form: Locator, value: string, pattern: RegExp) {
+  await optionsFor(page, form, pattern, async choices => {
+    if (!choices.includes(value)) throw new ShippingLabelError('ตัวเลือกนัดรับเปลี่ยนแล้ว กรุณาโหลดช่วงเวลาและเลือกใหม่')
+    const semantic = page.getByRole('option', { name: value, exact: true }).filter({ visible: true })
+    const option = await semantic.count() === 1 ? semantic : page.getByText(value, { exact: true }).filter({ visible: true }).last()
+    await option.click({ timeout: controlTimeout })
+  })
+}
+
+export class ShopeeShippingLabelGateway {
+  constructor(private auth: ShopeeAuthGateway) {}
+
+  async pickupOptions(orderId: string): Promise<PickupOption[]> {
+    return this.withPage(async page => {
+      await this.findOrder(page, orderId, false)
+      await (await orderAction(page, orderId, 'นัดรับสินค้า')).click({ timeout: controlTimeout })
+      const form = await this.pickupForm(page)
+      const dates: string[] = []
+      const currentDate = await optionsFor(page, form, datePattern, async choices => { dates.push(...choices) })
+      await form.getByText('วันเข้ารับสินค้า', { exact: true }).click()
+      const options: PickupOption[] = []
+      for (const date of dates) {
+        if (date !== currentDate || options.length) await selectOption(page, form, date, datePattern)
+        const time = form.getByText(timePattern).filter({ visible: true })
+        if (!await time.waitFor({ timeout: 2500 }).then(() => true, () => false)) {
+          options.push({ date, times: [] })
+          continue
+        }
+        await optionsFor(page, form, timePattern, async times => { options.push({ date, times }) })
+        await form.getByText('ช่วงเวลา', { exact: true }).click()
+      }
+      return options
+    })
+  }
+
+  async download(orderId: string, shipping: OrderShipping) {
+    return this.withPage(async page => {
+      await this.findOrder(page, orderId, shipping.arranged)
+      return this.print(page, await orderAction(page, orderId, printLabel), orderId)
+    })
+  }
+
+  async arrange(
+    orderId: string,
+    shipping: OrderShipping,
+    selection: PickupSelection | undefined,
+    beforeConfirm: () => void,
+  ) {
+    return this.withPage(async page => {
+      await this.findOrder(page, orderId, false)
+      let form: Locator
+      let pickupAction: Locator | undefined
+      if (shipping.carrier === 'express') {
+        if (!selection) throw new ShippingLabelError('เลือกวันและช่วงเวลานัดรับก่อนยืนยัน', 400)
+        pickupAction = await orderAction(page, orderId, 'นัดรับสินค้า')
+        await pickupAction.click({ timeout: controlTimeout })
+        form = await this.pickupForm(page)
+        await selectOption(page, form, selection.date, datePattern)
+        await selectOption(page, form, selection.time, timePattern)
+      } else {
+        await (await orderAction(page, orderId, 'จัดส่งสินค้า')).click({ timeout: controlTimeout })
+        const dropOff = page.getByText('ฉันจะจัดส่งเอง', { exact: true })
+        try {
+          await dropOff.waitFor({ timeout: controlTimeout })
+        } catch {
+          throw new ShippingLabelError('Shopee ไม่มีตัวเลือก Drop Off สำหรับออเดอร์นี้ กรุณาจัดการใน Seller Centre')
+        }
+        form = containingAction(dropOff, confirm)
+        if (!await form.getByText(orderPattern(orderId)).filter({ visible: true }).first().isVisible()) {
+          throw new ShippingLabelError('เลขคำสั่งซื้อในกล่องจัดส่งของ Shopee ไม่ตรงกับที่เลือก')
+        }
+        await dropOff.click({ timeout: controlTimeout })
+      }
+      const confirmation = await exactAction(form, confirm)
+      if (await confirmation.count() !== 1 || !await confirmation.isEnabled()) {
+        throw new ShippingLabelError('ปุ่มยืนยันจัดส่งใน Shopee ยังไม่พร้อม')
+      }
+      beforeConfirm()
+      await confirmation.click({ timeout: controlTimeout })
+      await browserStep('ยังไม่เห็นผลการยืนยันจัดส่งจาก Shopee กรุณาตรวจสถานะก่อนลองใหม่', async () => {
+        await form.waitFor({ state: 'hidden', timeout: 12000 })
+        await pickupAction?.waitFor({ state: 'hidden', timeout: 12000 })
+      })
+      // The Drop-off Detail dialog is shown after the state-changing confirmation.
+      if (shipping.carrier !== 'express') {
+        const detail = page.getByText('Drop-off Detail', { exact: true })
+        await detail.waitFor({ timeout: controlTimeout }).catch(() => {})
+        if (await detail.isVisible()) {
+          const action = await exactAction(containingAction(detail, printLabel), printLabel)
+          if (await action.count() === 1) return this.print(page, action, orderId)
+        }
+      }
+      await this.findOrder(page, orderId, true)
+      return this.print(page, await orderAction(page, orderId, printLabel), orderId)
+    })
+  }
+
+  private async pickupForm(page: Page) {
+    const date = page.getByText('วันเข้ารับสินค้า', { exact: true })
+    await date.waitFor({ timeout: controlTimeout })
+    return containingAction(date, confirm)
+  }
+
+  private async withPage<T>(operation: (page: Page) => Promise<T>) {
+    const current = this.auth.getPage()
+    if (!current || !this.auth.isActive()) throw new ShippingLabelError('กรุณาเชื่อมบัญชี Shopee ก่อน', 503)
+    const page = await current.context().newPage()
+    page.setDefaultTimeout(controlTimeout)
+    try {
+      return await operation(page)
+    } finally {
+      await page.close().catch(() => {})
+    }
+  }
+
+  private async findOrder(page: Page, orderId: string, arranged: boolean) {
+    const url = new URL('/portal/sale/order', sellerCentre)
+    url.search = new URLSearchParams({ type: 'toship', source: arranged ? 'processed' : 'to_process', sort_by: 'ship_by_date_asc' }).toString()
+    await browserStep('เปิดหน้ารายการจัดส่งใน Shopee ไม่สำเร็จ', () =>
+      page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 15000 }))
+    const order = page.getByText(new RegExp(`\\b${orderId}\\b`, 'i')).filter({ visible: true }).first()
+    if (await order.waitFor({ timeout: controlTimeout }).then(() => true, () => false)) return
+    await browserStep('ค้นหาออเดอร์ในหมวดจัดส่งของ Shopee ไม่สำเร็จ กรุณาซิงก์ข้อมูลล่าสุด', async () => {
+      const search = page.getByPlaceholder('ระบุรหัสคำสั่งซื้อ')
+      await search.fill(orderId)
+      try {
+        await (await exactAction(page, 'ตกลง')).click()
+      } catch (error) {
+        if (await order.isVisible()) return
+        throw error
+      }
+      await order.waitFor({ timeout: controlTimeout })
+    })
+  }
+
+  private async print(page: Page, action: Locator, orderId: string): Promise<Buffer[]> {
+    const pdfs: Array<Promise<Buffer | undefined>> = []
+    const context = page.context()
+    let popup: Page | undefined
+    // Subscribe before clicking so an initial navigation to a PDF can be captured.
+    const capturePopupPdf = (response: Response) => {
+      if (!/application\/pdf/i.test(response.headers()['content-type'] ?? '')) return
+      try {
+        const owner = response.request().frame().page()
+        pdfs.push((async () => {
+          const belongsToPrint = owner === page || owner === popup || await owner.opener() === page
+          return belongsToPrint ? response.body() : undefined
+        })().catch(() => undefined))
+      } catch { /* Responses from service workers have no frame. */ }
+    }
+    context.on('response', capturePopupPdf)
+    try {
+      const opened = page.waitForEvent('popup', { timeout: 12000 })
+      try {
+        await browserStep('กดพิมพ์ใบปะหน้าพัสดุใน Shopee ไม่สำเร็จ', () => action.click({ timeout: controlTimeout }))
+        popup = await browserStep('กดพิมพ์แล้ว แต่ Shopee ยังไม่เปิดแท็บใบปะหน้า', () => opened)
+      } catch (error) {
+        void opened.catch(() => {})
+        throw error
+      }
+      const printPage = popup
+      await browserStep('Shopee ไม่เปิดหน้าตัวอย่าง /awbprint', () =>
+        printPage.waitForURL(url => url.origin === sellerCentre && url.pathname === '/awbprint', { timeout: controlTimeout }))
+      await browserStep('Shopee เปิดแท็บแล้ว แต่ตัวอย่างใบปะหน้ายังไม่พร้อมพิมพ์', () =>
+        printPage.getByText('พิมพ์เอกสาร', { exact: true }).waitFor({ timeout: 12000 }))
+      const frame = printPage.locator(pdfFrameSelector).first()
+      const labelText = printPage.getByText(new RegExp(`\\b${orderId}\\b`, 'i')).filter({ visible: true }).first()
+      await Promise.any([
+        frame.waitFor({ state: 'attached', timeout: 15000 }),
+        labelText.waitFor({ timeout: 15000 }),
+      ]).catch(() => {})
+      // The document displayed by /awbprint is an iframe backed by a PDF blob.
+      const embedded = await printPage.evaluate(async selector => {
+        const frame = document.querySelector<HTMLIFrameElement>(selector)
+        if (!frame || new URL(frame.src).origin !== location.origin) return null
+        const response = await fetch(frame.src)
+        if (!response.ok) return null
+        const pdf = await response.blob()
+        if (pdf.type !== 'application/pdf' || pdf.size > 12 * 1024 * 1024) return null
+        return new Promise<string | ArrayBuffer | null>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(reader.result)
+          reader.onerror = () => reject(reader.error)
+          reader.readAsDataURL(pdf)
+        })
+      }, pdfFrameSelector).catch(() => null)
+      if (typeof embedded === 'string') return [Buffer.from(embedded.split(',')[1] ?? '', 'base64')]
+      const documents = (await Promise.all(pdfs)).filter((item): item is Buffer => !!item)
+      if (documents.length) return documents
+      // Some print jobs expose HTML instead of a downloadable PDF.
+      try {
+        const cdp = await context.newCDPSession(popup)
+        try {
+          const printed = await cdp.send('Page.printToPDF', { printBackground: true, preferCSSPageSize: true })
+          documents.push(Buffer.from(printed.data, 'base64'))
+        } finally {
+          await cdp.detach()
+        }
+      } catch {
+        throw new ShippingLabelError('Shopee เปิดหน้าพิมพ์แล้ว แต่ยังรับไฟล์ PDF อัตโนมัติไม่ได้')
+      }
+      return documents
+    } finally {
+      context.off('response', capturePopupPdf)
+      await popup?.close().catch(() => {})
+    }
+  }
+}

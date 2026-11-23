@@ -1,4 +1,4 @@
-FROM node:20-slim
+FROM node:22-slim
 
 # Install Chromium dependencies + VNC + noVNC
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     x11vnc xvfb fluxbox \
     novnc websockify \
     # Utils
-    procps \
+    procps fonts-noto-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
