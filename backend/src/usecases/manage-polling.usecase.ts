@@ -11,10 +11,14 @@ export class ManagePollingUseCase {
 
   start(): void {
     this.scheduler.start(async () => {
-      for (let i = 0; i < this.fetchOrdersList.length; i++) {
-        await this.checkAuthList[i].execute()   // re-auth if session expired
-        await this.fetchOrdersList[i].execute()
-      }
+      await Promise.all(this.fetchOrdersList.map(async (orders, i) => {
+        try {
+          const { loggedIn } = await this.checkAuthList[i].execute()
+          if (loggedIn) await orders.execute()
+        } catch (error) {
+          console.error(`Shopee polling failed for account ${i + 1}:`, error)
+        }
+      }))
     }, this.scheduler.getIntervalMs())
   }
 

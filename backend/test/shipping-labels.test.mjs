@@ -12,6 +12,75 @@ const input = { lines: [{ name: 'ชุดเด็ก', options: 'สีฟ้�
 const originalPdf = Buffer.from('%PDF-test')
 const image = Buffer.from('PNG-test')
 
+test('date folders use Bangkok time and keep the original location for reprints', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dated-label-test-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const store = new ShippingLabelStore(root)
+  const record = { ...input, accountId, order: { orderId }, firstCreatedAt: '2026-11-23T18:00:00Z' }
+  store.save(record)
+  store.savePdf(accountId, orderId, originalPdf)
+  store.rememberName(accountId, '123', 'ชื่อสินค้า')
+  const reopened = new ShippingLabelStore(root)
+  reopened.save({ ...record, text: 'พิมพ์ใหม่' })
+  assert.equal(reopened.artifactPath(accountId, orderId, 'pdf'), path.join(root, '2026-11-24', accountId, orderId, `${orderId}.pdf`))
+  assert.deepEqual(reopened.readPdf(accountId, orderId), originalPdf)
+  assert.equal(reopened.list([accountId]).length, 1)
+  assert.equal(fs.existsSync(path.join(root, 'names', `${accountId}.json`)), true)
+})
+
+test('legacy labels and names are copied once and can be removed by date', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'label-migration-test-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = path.join(root, 'source')
+  const target = path.join(root, 'target')
+  const oldOrder = path.join(source, accountId, 'orders', orderId)
+  fs.mkdirSync(oldOrder, { recursive: true })
+  fs.mkdirSync(target)
+  const record = { ...input, accountId, order: { orderId }, firstCreatedAt: '2026-11-23T18:00:00Z' }
+  fs.writeFileSync(path.join(oldOrder, 'label.json'), JSON.stringify(record))
+  fs.writeFileSync(path.join(oldOrder, `${orderId}.pdf`), originalPdf)
+  fs.writeFileSync(path.join(oldOrder, `${orderId}.png`), image)
+  fs.writeFileSync(path.join(source, accountId, 'names.json'), JSON.stringify({ 123: 'ชื่อเดิม', 124: 'ชื่อที่นำเข้า' }))
+  const store = new ShippingLabelStore(target)
+  store.rememberName(accountId, '123', 'ชื่อที่แก้แล้ว')
+  assert.equal(store.copyFrom(source, [accountId]), 1)
+  assert.deepEqual(store.getNames(accountId), { 123: 'ชื่อที่แก้แล้ว', 124: 'ชื่อที่นำเข้า' })
+  assert.deepEqual(store.readPdf(accountId, orderId), originalPdf)
+  assert.deepEqual(fs.readFileSync(store.artifactPath(accountId, orderId, 'png')), image)
+  assert.equal(fs.existsSync(path.join(oldOrder, `${orderId}.pdf`)), true)
+  fs.rmSync(path.join(target, '2026-11-24'), { recursive: true })
+  const reopened = new ShippingLabelStore(target)
+  assert.equal(reopened.copyFrom(source, [accountId]), 0)
+  assert.deepEqual(reopened.list([accountId]), [])
+  assert.equal(reopened.getNames(accountId)[124], 'ชื่อที่นำเข้า')
+})
+
+test('initialization creates both folders and moves saved names out of the label folder', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'packing-name-store-test-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const labels = path.join(root, 'nas', 'shipping-labels')
+  const names = path.join(root, 'nas', 'packing-product-names')
+  const store = new ShippingLabelStore(labels, names)
+  assert.ok(fs.statSync(labels).isDirectory())
+  assert.ok(fs.statSync(names).isDirectory())
+  store.rememberName(accountId, '123', 'ชื่อในโฟลเดอร์ใหม่')
+
+  const previous = new ShippingLabelStore(labels)
+  previous.rememberName(accountId, '124', 'ชื่อเดิม')
+  const oldAccountFolder = path.join(labels, accountId)
+  fs.mkdirSync(oldAccountFolder)
+  fs.writeFileSync(path.join(oldAccountFolder, 'names.json'), JSON.stringify({ 125: 'ชื่อจากโครงสร้างรุ่นแรก' }))
+
+  const migrated = new ShippingLabelStore(labels, names)
+  assert.deepEqual(migrated.getNames(accountId), {
+    123: 'ชื่อในโฟลเดอร์ใหม่', 124: 'ชื่อเดิม', 125: 'ชื่อจากโครงสร้างรุ่นแรก',
+  })
+  assert.ok(fs.existsSync(path.join(names, `${accountId}.json`)))
+  assert.equal(fs.existsSync(path.join(labels, 'names')), false)
+  assert.equal(fs.existsSync(path.join(oldAccountFolder, 'names.json')), false)
+  assert.deepEqual(new ShippingLabelStore(labels, names).getNames(accountId), migrated.getNames(accountId))
+})
+
 function setup(t, { arranged = false, carrier = 'spx', multiplePackages = false } = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'label-workflow-test-'))
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
@@ -49,16 +118,29 @@ function setup(t, { arranged = false, carrier = 'spx', multiplePackages = false 
 }
 
 test('an order outside the current feed can re-render its original PDF', async t => {
-  const { store, result, calls, service } = setup(t)
+  const monday = new Date('2026-11-23T16:59:00Z')
+  const tuesday = new Date('2026-11-23T17:00:00Z')
+  t.mock.timers.enable({ apis: ['Date'], now: monday })
+  const { store, result, calls, renderer, service } = setup(t)
+  const renderTimes = []
+  renderer.render = async (_pdf, _orderId, _carrier, _text, renderedAt) => {
+    renderTimes.push(renderedAt)
+    return { image, widthMm: 210, heightMm: 297 }
+  }
   const label = await service().generate(accountId, orderId, input, 'arrange')
+  const originalPath = store.artifactPath(accountId, orderId, 'png')
+  t.mock.timers.setTime(tuesday.getTime())
   result.toShipOrders = []
   assert.deepEqual(service().list().map(order => order.orderId), [orderId])
-  const edited = { ...input, text: 'แก้ชื่อ\nสีฟ้า 1 ชิ้น' }
+  const edited = { ...input, text: 'แก้ชื่อ\nสีฟ้า 1 ชิ้น', textMode: 'manual' }
   const updated = await service().generate(accountId, orderId, edited, 'read-label')
   assert.equal(calls.arrange, 1)
   assert.equal(calls.download, 0)
   assert.equal(updated.firstCreatedAt, label.firstCreatedAt)
+  assert.deepEqual(renderTimes, [monday.toISOString(), tuesday.toISOString()])
+  assert.equal(store.artifactPath(accountId, orderId, 'png'), originalPath)
   assert.notEqual(updated.imageVersion, label.imageVersion)
+  assert.equal(service().get(accountId, orderId).record.textMode, 'manual')
   assert.deepEqual(store.readPdf(accountId, orderId), originalPdf)
 })
 

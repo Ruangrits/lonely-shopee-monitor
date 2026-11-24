@@ -8,6 +8,7 @@ import { ShopeeAuthGateway } from './infrastructure/shopee/shopee-auth.gateway.j
 import { ShopeeApiGateway } from './infrastructure/shopee/shopee-api.gateway.js'
 import { ShopeeShippingLabelGateway } from './infrastructure/shopee/shopee-shipping-label.gateway.js'
 import { IntervalScheduler } from './infrastructure/interval-scheduler.js'
+import { LineMessaging } from './infrastructure/line-messaging.js'
 import { ShippingLabelRenderer } from './infrastructure/shipping-label/shipping-label-renderer.js'
 import { ShippingLabelStore } from './infrastructure/shipping-label/shipping-label.store.js'
 
@@ -20,12 +21,16 @@ import { createAuthRoutes } from './routes/auth.routes.js'
 import { createOrderRoutes } from './routes/order.routes.js'
 import { createSettingsRoutes } from './routes/settings.routes.js'
 import { createShippingLabelRoutes } from './routes/shipping-label.routes.js'
+import { createLineWebhookRoutes } from './routes/line-webhook.routes.js'
 import { OrderStateStore } from './infrastructure/order-state.store.js'
 import { ProductUnitStore } from './infrastructure/product-unit.store.js'
 import { createOrderStateRoutes, createUploadRoutes, IMAGE_BASE } from './routes/order-state.routes.js'
 
 // --- Data directory (configurable via .env) ---
 const dataDir = path.resolve(process.env.DATA_DIR || './data')
+const legacyShippingLabelDir = path.join(dataDir, 'shipping-labels')
+const shippingLabelDir = path.resolve(process.env.SHIPPING_LABEL_DIR || legacyShippingLabelDir)
+const packingProductNamesDir = path.resolve(process.env.PACKING_PRODUCT_NAMES_DIR || path.join(dataDir, 'packing-product-names'))
 
 const orderStateStore = new OrderStateStore(path.join(dataDir, 'order-states.json'))
 const productUnits = new ProductUnitStore(path.join(dataDir, 'product-units.json'))
@@ -84,8 +89,10 @@ const port = process.env.PORT || 3001
 const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173')
   .split(',')
   .map(o => o.trim())
-  .concat(['http://localhost:6889'])
+  .concat(['http://localhost:6889', 'http://127.0.0.1:6889'])
 app.use(cors({ origin: allowedOrigins }))
+const line = new LineMessaging(process.env)
+app.use('/api/line/webhook', createLineWebhookRoutes(line))
 app.use(express.json())
 
 app.use('/api/images', express.static(IMAGE_BASE))
@@ -95,9 +102,24 @@ app.use('/api/orders', createOrderRoutes(fetchOrdersList, productUnits))
 app.use('/api/settings', createSettingsRoutes(managePolling))
 app.use('/api/order-states', createOrderStateRoutes(orderStateStore))
 app.use('/api/uploads', createUploadRoutes())
-app.use('/api/shipping-labels', createShippingLabelRoutes(new ManageShippingLabelsUseCase(
-  shippingAccounts, new ShippingLabelStore(path.join(dataDir, 'shipping-labels')), new ShippingLabelRenderer(),
-)))
+let shippingLabels: { store: ShippingLabelStore; routes: ReturnType<typeof createShippingLabelRoutes> } | undefined
+app.use('/api/shipping-labels', (req, res, next) => {
+  try {
+    if (!shippingLabels) {
+      const store = new ShippingLabelStore(shippingLabelDir, packingProductNamesDir)
+      const transferred = store.copyFrom(legacyShippingLabelDir, [...shippingAccounts.keys()])
+      if (transferred) console.log(`Imported ${transferred} shipping labels into the configured storage`)
+      const labels = new ManageShippingLabelsUseCase(shippingAccounts, store, new ShippingLabelRenderer(), line)
+      shippingLabels = { store, routes: createShippingLabelRoutes(labels, line) }
+    }
+    shippingLabels.store.assertAvailable()
+  } catch (error) {
+    console.warn('Shipping label storage unavailable:', error instanceof Error ? error.message : error)
+    res.status(503).json({ error: 'ยังเข้าโฟลเดอร์ใบปะหน้าไม่ได้ กรุณาตรวจการเชื่อมต่อ NAS และสิทธิ์เข้าถึงแล้วลองใหม่' })
+    return
+  }
+  shippingLabels.routes(req, res, next)
+})
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' })

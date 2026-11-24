@@ -18,6 +18,7 @@ export interface PackingLine {
 export interface ShippingLabelDraft {
   lines: PackingLine[]
   text: string
+  textMode?: 'automatic' | 'manual'
   pickup?: PickupSelection
 }
 
@@ -31,6 +32,8 @@ export interface ShippingLabelRecord extends ShippingLabelDraft {
   imageVersion?: string
   widthMm?: number
   heightMm?: number
+  lineDelivery?: 'accepted' | 'failed'
+  lineDelivered?: true
 }
 
 export interface ShippingLabelDocument {
@@ -48,10 +51,15 @@ export interface ShippingLabelGateway {
   arrange(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void): Promise<Buffer[]>
 }
 
+export interface ShippingLabelLinePort {
+  readonly sendingEnabled: boolean
+  sendImage(accountId: string, orderId: string, version: string): Promise<void>
+}
+
 export interface ShippingLabelRendererPort {
   preflight(text: string, carrier: ShippingCarrier): void
   checkDocument(pdf: Buffer, orderId: string): Promise<unknown>
-  render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, createdAt: string): Promise<{
+  render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, renderedAt: string): Promise<{
     image: Buffer; widthMm: number; heightMm: number
   }>
 }

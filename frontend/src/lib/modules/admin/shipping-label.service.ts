@@ -17,6 +17,7 @@ export interface PickupSelection {
 export interface LabelDraft {
   lines: PackingLine[]
   text: string
+  textMode?: 'automatic' | 'manual'
   pickup?: PickupSelection
 }
 
@@ -25,6 +26,8 @@ export interface LabelRecord extends LabelDraft {
   imageVersion?: string
   widthMm?: number
   heightMm?: number
+  lineDelivery?: 'accepted' | 'failed'
+  lineDelivered?: true
 }
 
 export interface LabelDocument {
@@ -59,6 +62,7 @@ async function json<T>(url: string, method = 'GET', payload?: object): Promise<T
 
 export const shippingLabelService = {
   list: () => json<Order[]>(root),
+  lineDeliveries: () => json<{ accountId: string; orderId: string }[]>(`${root}/line-deliveries`),
   get: (order: Order) => json<LabelDocument>(orderUrl(order)),
   pickupOptions: (order: Order) => json<{ arranged: boolean; options: PickupOption[] }>(`${orderUrl(order)}/pickup-options`),
   generate: (order: Order, draft: LabelDraft, intent: 'arrange' | 'read-label') =>

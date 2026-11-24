@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import ImageLightbox from '$lib/components/ImageLightbox.svelte'
   import { replacementFor, variantIdentity, type Order, type VariantChange } from '$lib/modules/dashboard/data'
+  import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
   import type { LocalOrderState, NoStockReason } from '$lib/modules/order-processing/data'
   import { adminService } from '../admin.service'
   import AdminImageManagerDialog from './AdminImageManagerDialog.svelte'
@@ -9,7 +11,7 @@
     order: Order
     localState: LocalOrderState | null
     onClose: () => void
-    onUpdated: () => void
+    onUpdated: (state?: LocalOrderState) => void
     onLabel: () => void
   } = $props()
 
@@ -22,10 +24,14 @@
   let submitting = $state(false)
   let errorMsg = $state('')
   let showImageManager = $state(false)
+  let openImage = $state<{ src: string; alt: string } | null>(null)
+  let failedImages = $state<string[]>([])
   let replacements = $state<string[]>([])
   let unitDrafts = $state<Array<{ productName: string; originalUnit: string; unit: string }>>([])
 
   const orderState = $derived(localState?.state ?? 'pending')
+  const checkingStock = $derived(mode === 'main' && orderState === 'with_stock')
+  const evidenceImages = $derived(localState?.imageUrls ?? [])
 
   function editVariants() {
     replacements = order.items.map((_, index) => replacementFor(order.items, index, localState?.variantChanges ?? []) ?? '')
@@ -120,7 +126,7 @@
     errorMsg = ''
     try {
       const note = pendingNote.trim()
-      if (note) {
+      if (note || localState?.imageUrls.length || localState?.variantChanges?.length) {
         const payload = { state: 'pending' as const, imageUrls: localState?.imageUrls ?? [], note }
         const result = localState
           ? await adminService.updateOrderState(order.orderId, payload).promise
@@ -193,31 +199,37 @@
 
 </script>
 
-{#if showImageManager && localState}
+{#snippet actionIcon(name: string)}
+  <span class="material-icons-outlined md-18 shrink-0" aria-hidden="true">{name}</span>
+{/snippet}
+
+{#if showImageManager}
   <AdminImageManagerDialog
     orderId={order.orderId}
-    existingImageUrls={localState.imageUrls}
-    onSave={() => { showImageManager = false; onUpdated() }}
+    existingImageUrls={evidenceImages}
+    markInStock={orderState === 'pending'}
+    onSave={(state) => { showImageManager = false; onUpdated(state) }}
     onClose={() => showImageManager = false}
   />
 {:else}
   <div
-    class="fixed inset-0 bg-black/50 z-50 flex items-end justify-center"
+    class="fixed inset-0 z-50 flex items-end justify-center bg-black/50 {checkingStock ? 'sm:items-center sm:px-4' : ''}"
     onclick={(e) => { if (e.target === e.currentTarget) onClose() }}
     onkeydown={(e) => { if (e.key === 'Escape') onClose() }}
     role="dialog"
     aria-modal="true"
+    aria-labelledby="admin-order-actions-title"
     tabindex={-1}
   >
-    <div class="bg-white w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-2xl px-4 pb-6 pt-3">
+    <div class="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-2xl bg-white px-4 pb-6 pt-3 {checkingStock ? 'sm:rounded-2xl sm:px-6 sm:pt-5' : ''}">
 
       <!-- Handle -->
-      <div class="flex justify-center mb-3">
+      <div class="mb-3 flex justify-center {checkingStock ? 'sm:hidden' : ''}">
         <div class="w-10 h-1 bg-grey-200 rounded-full"></div>
       </div>
 
       <!-- Order ID + state label -->
-      <div class="text-xs text-grey-300 text-center mb-4">
+      <div id="admin-order-actions-title" class={checkingStock ? 'mb-4 text-sm font-semibold text-slate-700' : 'mb-4 text-center text-xs text-grey-300'}>
         #{order.orderId}
         {#if orderState === 'pending'}· รอดำเนินการ
         {:else if orderState === 'with_stock'}· มีของ
@@ -230,36 +242,64 @@
       {/if}
 
       {#if mode === 'main'}
+        {#if checkingStock || (orderState === 'pending' && evidenceImages.length)}
+          <section aria-labelledby="admin-stock-photos" class="mb-4">
+            <h2 id="admin-stock-photos" class="mb-2 text-sm font-semibold text-slate-900">{checkingStock ? 'รูปจากหน้าร้าน' : 'รูปแนบ'}</h2>
+            {#if evidenceImages.length}
+              <div class="grid gap-2 {evidenceImages.length > 1 ? 'grid-cols-2' : 'grid-cols-1'}">
+                {#each evidenceImages as url, index}
+                  {@const src = orderProcessingService.imageUrl(url)}
+                  {@const alt = `${checkingStock ? 'รูปที่หน้าร้านแนบ' : 'รูปแนบ'} ${index + 1}`}
+                  {#if failedImages.includes(url)}
+                    <p class="grid min-h-20 place-items-center rounded-lg border border-slate-200 bg-slate-50 p-2 text-center text-xs text-slate-600">เปิดรูป {index + 1} ไม่สำเร็จ</p>
+                  {:else}
+                    <button type="button" aria-label={`ขยาย${alt}`} onclick={() => openImage = { src, alt }}
+                      class="block w-full cursor-zoom-in overflow-hidden rounded-lg border border-slate-200 bg-slate-50 focus-visible:outline-2 focus-visible:outline-primary-500">
+                      <img {src} {alt} class="block w-full object-contain {evidenceImages.length > 1 ? 'h-28 sm:h-32' : 'h-40 sm:h-48'}"
+                        loading={index < 2 ? 'eager' : 'lazy'} decoding="async" onerror={() => failedImages = [...failedImages, url]} />
+                    </button>
+                  {/if}
+                {/each}
+              </div>
+            {:else}
+              <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">ยังไม่มีรูปจากหน้าร้าน</p>
+            {/if}
+          </section>
+        {/if}
         <div class="flex flex-col gap-2">
 
           {#if order.accountId && order.shipping}
-            <button type="button" class="min-h-11 rounded-xl border border-primary-300 bg-primary-50 px-4 py-3 text-left text-sm font-semibold text-slate-950 hover:bg-primary-100"
-              disabled={submitting} onclick={onLabel}>ใบปะหน้าพัสดุ</button>
+            <button type="button" class="min-h-11 rounded-xl border px-4 py-3 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:opacity-60 {checkingStock
+              ? 'border-primary-500 bg-primary-500 text-center text-white hover:bg-[#b0174a]'
+              : 'border-primary-300 bg-primary-50 text-left text-slate-950 hover:bg-primary-100'}"
+              disabled={submitting} onclick={onLabel}>{checkingStock ? 'พิมพ์ใบปะหน้า' : 'ใบปะหน้าพัสดุ'}</button>
           {/if}
 
           {#if order.items.length > 0 && orderState !== 'admin_completed'}
             <button
-              class="text-left px-4 py-3 bg-primary-50 text-primary-500 border border-primary-100 rounded-xl text-sm font-semibold hover:bg-primary-100"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-primary-50 text-primary-500 border border-primary-100 rounded-xl text-sm font-semibold hover:bg-primary-100"
               onclick={editVariants}
               disabled={submitting}
-            >แก้ไขตัวเลือกสินค้า</button>
+            >{@render actionIcon('tune')} แก้ตัวเลือกสินค้า</button>
           {/if}
 
           {#if order.accountId && order.items.some(item => item.productName.trim())}
             <button
               type="button"
-              class="min-h-11 rounded-xl border border-slate-300 px-4 py-3 text-left text-sm font-semibold text-slate-800 hover:bg-slate-50"
+              class="flex min-h-11 items-center gap-2.5 rounded-xl border border-slate-300 px-4 py-3 text-left text-sm font-semibold text-slate-800 hover:bg-slate-50"
               onclick={editUnits}
               disabled={submitting}
-            >ตั้งหน่วยสินค้า</button>
+            >{@render actionIcon('straighten')} ตั้งค่าหน่วยสินค้า</button>
           {/if}
 
           {#if orderState === 'pending'}
             <button
-              class="text-left px-4 py-3 bg-success-50 text-success-200 border border-success-100 rounded-xl text-sm font-semibold hover:bg-success-100 transition-colors disabled:opacity-50"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-success-50 text-success-200 border border-success-100 rounded-xl text-sm font-semibold hover:bg-success-100 transition-colors disabled:opacity-50"
               disabled={submitting}
               onclick={markAdminCompleted}
-            >✓ ดำเนินการหลังบ้านแล้ว</button>
+            >{@render actionIcon('check_circle_outline')} ทำเครื่องหมายว่าเสร็จสิ้น</button>
             <button
               class="text-left px-4 py-3 bg-yellow-50 text-yellow-700 border border-yellow-200 rounded-xl text-sm font-semibold hover:bg-yellow-100 transition-colors"
               onclick={() => { mode = 'add_note'; pendingNote = localState?.note ?? ''; errorMsg = '' }}
@@ -267,41 +307,49 @@
 
           {:else if orderState === 'with_stock' || orderState === 'no_stock'}
             <button
-              class="text-left px-4 py-3 bg-orange-50 text-orange-700 border border-orange-200 rounded-xl text-sm font-semibold hover:bg-orange-100 transition-colors disabled:opacity-50"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-orange-50 text-orange-700 border border-orange-200 rounded-xl text-sm font-semibold hover:bg-orange-100 transition-colors disabled:opacity-50"
               disabled={submitting}
               onclick={() => { mode = 'move_to_pending'; pendingNote = ''; errorMsg = '' }}
-            >↩ ย้ายกลับรอดำเนินการ</button>
+            >{@render actionIcon('undo')} ย้ายกลับไปรอดำเนินการ</button>
             <button
-              class="text-left px-4 py-3 bg-success-50 text-success-200 border border-success-100 rounded-xl text-sm font-semibold hover:bg-success-100 transition-colors disabled:opacity-50"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-success-50 text-success-200 border border-success-100 rounded-xl text-sm font-semibold hover:bg-success-100 transition-colors disabled:opacity-50"
               disabled={submitting}
               onclick={markAdminCompleted}
-            >✓ ดำเนินการหลังบ้านแล้ว</button>
+            >{@render actionIcon('check_circle_outline')} ทำเครื่องหมายว่าเสร็จสิ้น</button>
             <button
-              class="text-left px-4 py-3 bg-purple-50 text-purple-700 border border-purple-200 rounded-xl text-sm font-semibold hover:bg-purple-100 transition-colors"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-purple-50 text-purple-700 border border-purple-200 rounded-xl text-sm font-semibold hover:bg-purple-100 transition-colors"
               onclick={() => {
                 mode = 'change_status'
                 errorMsg = ''
                 newState = orderState === 'with_stock' ? 'no_stock' : 'with_stock'
                 newNote = localState?.note ?? ''
               }}
-            >🔄 เปลี่ยน status</button>
-            <button
-              class="text-left px-4 py-3 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-sm font-semibold hover:bg-blue-100 transition-colors"
-              onclick={() => showImageManager = true}
-            >📷 จัดการรูปภาพ ({localState?.imageUrls.length ?? 0} ใบ)</button>
-
+            >{@render actionIcon('swap_horiz')} เปลี่ยนสถานะสินค้า</button>
           {:else if orderState === 'admin_completed'}
             <button
-              class="text-left px-4 py-3 bg-orange-50 text-orange-700 border border-orange-200 rounded-xl text-sm font-semibold hover:bg-orange-100 transition-colors disabled:opacity-50"
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-orange-50 text-orange-700 border border-orange-200 rounded-xl text-sm font-semibold hover:bg-orange-100 transition-colors disabled:opacity-50"
               disabled={submitting}
               onclick={() => { mode = 'move_to_pending'; pendingNote = ''; errorMsg = '' }}
-            >↩ ย้ายกลับรอดำเนินการ</button>
+            >{@render actionIcon('undo')} ย้ายกลับไปรอดำเนินการ</button>
+          {/if}
+
+          {#if orderState !== 'admin_completed'}
+            <button
+              type="button"
+              class="flex items-center gap-2.5 text-left px-4 py-3 bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-sm font-semibold hover:bg-blue-100 transition-colors"
+              onclick={() => showImageManager = true}
+            >{@render actionIcon('photo_library')} {evidenceImages.length ? `จัดการรูปแนบ (${evidenceImages.length} รูป)` : 'แนบรูปภาพ'}</button>
           {/if}
 
           <button
-            class="text-left px-4 py-3 bg-white text-grey-300 border border-grey-100 rounded-xl text-sm hover:bg-grey-50 transition-colors"
+            type="button"
+            class="flex items-center gap-2.5 text-left px-4 py-3 bg-white text-grey-300 border border-grey-100 rounded-xl text-sm hover:bg-grey-50 transition-colors"
             onclick={onClose}
-          >ยกเลิก</button>
+          >{@render actionIcon('close')} ปิดเมนู</button>
         </div>
 
       {:else if mode === 'edit_units'}
@@ -457,4 +505,8 @@
 
     </div>
   </div>
+{/if}
+
+{#if openImage}
+  <ImageLightbox src={openImage.src} alt={openImage.alt} onClose={() => openImage = null} />
 {/if}

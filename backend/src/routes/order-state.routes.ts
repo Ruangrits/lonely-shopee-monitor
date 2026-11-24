@@ -133,10 +133,11 @@ export function createOrderStateRoutes(store: OrderStateStore) {
         res.status(409).json({ error: 'Order status has already changed' })
         return
       }
+      const mergedImages = [...new Set([...(existing?.imageUrls ?? []), ...imageUrls])]
       const localState: LocalOrderState = existing && existing.state !== 'pending'
-        ? { ...existing, imageUrls: [...new Set([...existing.imageUrls, ...imageUrls])] }
+        ? { ...existing, imageUrls: mergedImages }
         : {
-            orderId, state, reason: reason as LocalOrderState['reason'], imageUrls,
+            orderId, state, reason: reason as LocalOrderState['reason'], imageUrls: mergedImages,
             note: note === undefined ? existing?.note : note.trim() || undefined,
             processedAt: new Date().toISOString(),
             variantChanges: existing?.variantChanges,
@@ -160,13 +161,11 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
     try {
       const existing = store.get(orderId)
-      if (!existing || existing.state === 'pending') {
-        res.status(409).json({ error: 'Order status has already changed' })
-        return
-      }
       const removed = new Set<string>(remove)
-      const imageUrls = [...new Set([...existing.imageUrls.filter(url => !removed.has(url)), ...add])]
-      store.set({ ...existing, imageUrls })
+      const imageUrls = [...new Set([...(existing?.imageUrls ?? []).filter(url => !removed.has(url)), ...add])]
+      if (existing || imageUrls.length) {
+        store.set({ ...(existing ?? { orderId, state: 'pending', processedAt: new Date().toISOString() }), imageUrls })
+      }
       res.json({ imageUrls })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'

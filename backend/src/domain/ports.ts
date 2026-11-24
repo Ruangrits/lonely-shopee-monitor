@@ -7,6 +7,7 @@ export interface AuthResult {
 }
 
 export interface AuthGateway {
+  runInSession<T>(task: () => Promise<T>): Promise<T>
   launch(): Promise<void>
   login(username: string, password: string): Promise<AuthResult>
   waitForVerification(): Promise<{ success: boolean; error?: string }>

@@ -9,7 +9,11 @@ const confirm = 'ยืนยัน'
 const datePattern = /^\d{2}[-/]\d{2}[-/]\d{4}(?:\s+\S+)?$/u
 const timePattern = /^\d{2}:\d{2}\s*[-–]\s*\d{2}:\d{2}$/u
 const controlTimeout = 7000
+const labelPreparationTimeout = 30000
 const pdfFrameSelector = 'iframe[type="application/pdf"][src^="blob:"]'
+
+class OrderActionUnavailable extends ShippingLabelError {}
+class OrderNotFound extends ShippingLabelError {}
 
 function button(page: Page | Locator, label: string) {
   return page.getByRole('button', { name: label, exact: true }).or(page.getByRole('link', { name: label, exact: true }))
@@ -38,16 +42,26 @@ async function browserStep<T>(message: string, run: () => Promise<T>): Promise<T
   }
 }
 
-async function orderAction(page: Page, orderId: string, label: string): Promise<Locator> {
-  const match = page.getByText(new RegExp(`\\b${orderId}\\b`, 'i')).filter({ visible: true })
+async function orderAction(page: Page, orderId: string, ...labels: string[]): Promise<{ action: Locator; label: string }> {
+  const match = page.getByText(orderPattern(orderId)).filter({ visible: true })
   const otherOrder = new RegExp(`หมายเลขคำสั่งซื้อ\\s*[:#]?\\s*(?!${orderId}\\b)[a-z0-9]{10,25}\\b`, 'i')
-  const matchingOrder = containingAction(match, label).filter({ hasNotText: otherOrder, visible: true })
-  if (await matchingOrder.count() !== 1) {
-    throw new ShippingLabelError('ไม่พบปุ่มสำหรับออเดอร์นี้ใน Shopee')
+  const choices = labels.map(label => {
+    const card = containingAction(match, label).filter({ hasNotText: otherOrder, visible: true })
+    return { label, card, visible: card.getByText(label, { exact: true }).filter({ visible: true }) }
+  })
+  try {
+    await choices.map(choice => choice.visible).reduce((all, choice) => all.or(choice)).first().waitFor({ timeout: controlTimeout })
+  } catch {
+    throw new OrderActionUnavailable(`ไม่พบปุ่ม “${labels.join('” หรือ “')}” ของออเดอร์นี้ใน Shopee`)
   }
-  const action = await exactAction(matchingOrder, label)
-  if (await action.count() !== 1) throw new ShippingLabelError('ปุ่มของออเดอร์นี้ใน Shopee ไม่ชัดเจน')
-  return action
+  for (const { label, card, visible } of choices) {
+    if (!(await visible.count())) continue
+    if (await card.count() !== 1) throw new ShippingLabelError('พบหลายการ์ดที่ตรงกับออเดอร์ใน Shopee')
+    const action = await exactAction(card, label)
+    if (await action.count() !== 1) throw new ShippingLabelError('ปุ่มของออเดอร์นี้ใน Shopee ไม่ชัดเจน')
+    return { action, label }
+  }
+  throw new OrderActionUnavailable('ปุ่มของออเดอร์นี้ใน Shopee เปลี่ยนระหว่างค้นหา กรุณาลองใหม่')
 }
 
 async function optionsFor(page: Page, form: Locator, pattern: RegExp, read: (choices: string[]) => Promise<void>) {
@@ -77,8 +91,9 @@ export class ShopeeShippingLabelGateway {
 
   async pickupOptions(orderId: string): Promise<PickupOption[]> {
     return this.withPage(async page => {
-      await this.findOrder(page, orderId, false)
-      await (await orderAction(page, orderId, 'นัดรับสินค้า')).click({ timeout: controlTimeout })
+      await this.findOrder(page, orderId)
+      const { action } = await orderAction(page, orderId, 'นัดรับสินค้า')
+      await action.click({ timeout: controlTimeout })
       const form = await this.pickupForm(page)
       const dates: string[] = []
       const currentDate = await optionsFor(page, form, datePattern, async choices => { dates.push(...choices) })
@@ -98,11 +113,8 @@ export class ShopeeShippingLabelGateway {
     })
   }
 
-  async download(orderId: string, shipping: OrderShipping) {
-    return this.withPage(async page => {
-      await this.findOrder(page, orderId, shipping.arranged)
-      return this.print(page, await orderAction(page, orderId, printLabel), orderId)
-    })
+  async download(orderId: string, _shipping: OrderShipping) {
+    return this.withPage(page => this.printExistingOrder(page, orderId))
   }
 
   async arrange(
@@ -112,18 +124,21 @@ export class ShopeeShippingLabelGateway {
     beforeConfirm: () => void,
   ) {
     return this.withPage(async page => {
-      await this.findOrder(page, orderId, false)
+      await this.findOrder(page, orderId)
+      const arrangeLabel = shipping.carrier === 'express' ? 'นัดรับสินค้า' : 'จัดส่งสินค้า'
+      const { action, label } = await orderAction(page, orderId, printLabel, arrangeLabel)
+      if (label === printLabel) return this.print(page, action, orderId)
       let form: Locator
       let pickupAction: Locator | undefined
       if (shipping.carrier === 'express') {
         if (!selection) throw new ShippingLabelError('เลือกวันและช่วงเวลานัดรับก่อนยืนยัน', 400)
-        pickupAction = await orderAction(page, orderId, 'นัดรับสินค้า')
+        pickupAction = action
         await pickupAction.click({ timeout: controlTimeout })
         form = await this.pickupForm(page)
         await selectOption(page, form, selection.date, datePattern)
         await selectOption(page, form, selection.time, timePattern)
       } else {
-        await (await orderAction(page, orderId, 'จัดส่งสินค้า')).click({ timeout: controlTimeout })
+        await action.click({ timeout: controlTimeout })
         const dropOff = page.getByText('ฉันจะจัดส่งเอง', { exact: true })
         try {
           await dropOff.waitFor({ timeout: controlTimeout })
@@ -146,18 +161,35 @@ export class ShopeeShippingLabelGateway {
         await form.waitFor({ state: 'hidden', timeout: 12000 })
         await pickupAction?.waitFor({ state: 'hidden', timeout: 12000 })
       })
-      // The Drop-off Detail dialog is shown after the state-changing confirmation.
       if (shipping.carrier !== 'express') {
-        const detail = page.getByText('Drop-off Detail', { exact: true })
-        await detail.waitFor({ timeout: controlTimeout }).catch(() => {})
-        if (await detail.isVisible()) {
-          const action = await exactAction(containingAction(detail, printLabel), printLabel)
-          if (await action.count() === 1) return this.print(page, action, orderId)
+        try {
+          const detail = page.getByText('Drop-off Detail', { exact: true }).filter({ visible: true })
+          const scope = containingAction(detail, printLabel)
+          await scope.getByText(printLabel, { exact: true }).filter({ visible: true }).first().waitFor({ timeout: labelPreparationTimeout })
+          const printAction = await exactAction(scope, printLabel)
+          // Wait until Shopee enables printing before starting the popup timeout.
+          await printAction.click({ trial: true, timeout: labelPreparationTimeout })
+          return await this.print(page, printAction, orderId)
+        } catch (error) {
+          if (!(error instanceof ShippingLabelError) && !(error instanceof Error && error.name === 'TimeoutError')) throw error
+          // The shipment was confirmed. Recover only by searching for its print action.
         }
       }
-      await this.findOrder(page, orderId, true)
-      return this.print(page, await orderAction(page, orderId, printLabel), orderId)
+      return this.printExistingOrder(page, orderId)
     })
+  }
+
+  private async printExistingOrder(page: Page, orderId: string) {
+    const findPrintAction = async () => {
+      await this.findOrder(page, orderId)
+      return (await orderAction(page, orderId, printLabel)).action
+    }
+    const action = await findPrintAction().catch(error => {
+      if (!(error instanceof OrderActionUnavailable || error instanceof OrderNotFound)) throw error
+      // The order or its print action can take time to appear after confirmation.
+      return findPrintAction()
+    })
+    return this.print(page, action, orderId)
   }
 
   private async pickupForm(page: Page) {
@@ -166,35 +198,39 @@ export class ShopeeShippingLabelGateway {
     return containingAction(date, confirm)
   }
 
-  private async withPage<T>(operation: (page: Page) => Promise<T>) {
-    const current = this.auth.getPage()
-    if (!current || !this.auth.isActive()) throw new ShippingLabelError('กรุณาเชื่อมบัญชี Shopee ก่อน', 503)
-    const page = await current.context().newPage()
-    page.setDefaultTimeout(controlTimeout)
-    try {
-      return await operation(page)
-    } finally {
-      await page.close().catch(() => {})
-    }
+  private withPage<T>(operation: (page: Page) => Promise<T>) {
+    return this.auth.runInSession(async () => {
+      const current = this.auth.getPage()
+      if (!current || !this.auth.isActive()) throw new ShippingLabelError('กรุณาเชื่อมบัญชี Shopee ก่อน', 503)
+      const page = await current.context().newPage()
+      page.setDefaultTimeout(controlTimeout)
+      try {
+        return await operation(page)
+      } finally {
+        await page.close().catch(() => {})
+      }
+    })
   }
 
-  private async findOrder(page: Page, orderId: string, arranged: boolean) {
+  private async findOrder(page: Page, orderId: string) {
     const url = new URL('/portal/sale/order', sellerCentre)
-    url.search = new URLSearchParams({ type: 'toship', source: arranged ? 'processed' : 'to_process', sort_by: 'ship_by_date_asc' }).toString()
+    url.search = new URLSearchParams({ type: 'toship', source: 'all', sort_by: 'ship_by_date_asc' }).toString()
     await browserStep('เปิดหน้ารายการจัดส่งใน Shopee ไม่สำเร็จ', () =>
       page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 15000 }))
-    const order = page.getByText(new RegExp(`\\b${orderId}\\b`, 'i')).filter({ visible: true }).first()
-    if (await order.waitFor({ timeout: controlTimeout }).then(() => true, () => false)) return
-    await browserStep('ค้นหาออเดอร์ในหมวดจัดส่งของ Shopee ไม่สำเร็จ กรุณาซิงก์ข้อมูลล่าสุด', async () => {
-      const search = page.getByPlaceholder('ระบุรหัสคำสั่งซื้อ')
+    await browserStep('เลือกความเร่งด่วนในการจัดส่งเป็นทั้งหมดใน Shopee ไม่สำเร็จ', async () => {
+      const urgency = page.getByText(/^ความเร่งด่วน\s*ในการจัดส่ง$/u).filter({ visible: true })
+      const filters = containingAction(urgency, 'ทั้งหมด')
+      await filters.getByText('ทั้งหมด', { exact: true }).filter({ visible: true }).click({ timeout: controlTimeout })
+    })
+    const order = page.getByText(orderPattern(orderId)).filter({ visible: true }).first()
+    const search = page.getByPlaceholder('ระบุรหัสคำสั่งซื้อ')
+    const searchFailed = 'ค้นหาออเดอร์ในหมวดจัดส่งของ Shopee ไม่สำเร็จ กรุณาซิงก์ข้อมูลล่าสุด'
+    await browserStep(searchFailed, async () => {
       await search.fill(orderId)
-      try {
-        await (await exactAction(page, 'ตกลง')).click()
-      } catch (error) {
-        if (await order.isVisible()) return
-        throw error
-      }
-      await order.waitFor({ timeout: controlTimeout })
+      await (await exactAction(page, 'ตกลง')).click()
+    })
+    await order.waitFor({ timeout: controlTimeout }).catch(() => {
+      throw new OrderNotFound(searchFailed, 502)
     })
   }
 

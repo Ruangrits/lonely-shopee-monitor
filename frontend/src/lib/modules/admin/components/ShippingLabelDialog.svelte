@@ -5,42 +5,86 @@
   import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
   import { shippingLabelService, type LabelDocument, type PackingLine, type PickupOption } from '../shipping-label.service'
 
-  let { order, localState, onClose, onChanged }: {
+  let { order, localState, onClose, onChanged, onLineSent }: {
     order: Order
     localState: LocalOrderState | null
     onClose: () => void
-    onChanged: (hasPdf: boolean) => void
+    onChanged: (hasPdf: boolean, lineDelivered: boolean) => void
+    onLineSent: () => void
   } = $props()
 
   let dialog: HTMLDialogElement
   let label = $state<LabelDocument>()
   let lines = $state<PackingLine[]>([])
   let editedText = $state<string | null>(null)
+  let legacyText = $state<string | null>(null)
   let options = $state<PickupOption[]>([])
   let date = $state('')
   let time = $state('')
   let loading = $state(true)
   let loadingTimes = $state(false)
   let generating = $state(false)
+  let checkingLabel = $state(false)
   let printing = $state(false)
+  let shareableImage = $state<{ url: string; file: File }>()
+  let preparingShare = $state(false)
+  let sharingImage = $state(false)
   let savingName = $state<number | null>(null)
   let error = $state('')
+  let generationError = $state('')
   let timeError = $state('')
   let feedback = $state('')
-
-  const text = $derived(editedText ?? [
+  const suggestedText = $derived([
     ...(label?.carrier === 'express' ? ['นัดรับ', 'ไรเดอร์มารับ'] : []),
     ...lines.flatMap(line => [line.name.trim(), line.options.trim()].filter(Boolean)),
   ].join('\n'))
+  const text = $derived(editedText ?? legacyText ?? suggestedText)
   const needsPickup = $derived(label?.carrier === 'express' && !label.arranged && !label.hasPdf && !label.blockReason)
   const times = $derived(options.find(option => option.date === date)?.times ?? [])
   const record = $derived(label?.record)
   const imageUrl = $derived(record?.imageVersion && record.text === text.trim()
     ? shippingLabelService.imageUrl(order, record.imageVersion) : '')
+  const downloadUrl = $derived(imageUrl ? `${imageUrl}&download=1` : '')
   const canGenerate = $derived(!!label && !label.blockReason && !!lines.length &&
     lines.every(line => !!line.name.trim()) && !!text.trim() && (!needsPickup || (date && times.includes(time))))
 
   const carrierNames = { spx: 'SPX Express', flash: 'Flash Express', express: 'Express Delivery' }
+
+  $effect(() => {
+    const url = imageUrl
+    const fileName = `${order.orderId}.png`
+    shareableImage = undefined
+    preparingShare = false
+    if (!url || !matchMedia('(pointer: coarse)').matches || !navigator.share || !navigator.canShare) return
+
+    const controller = new AbortController()
+    preparingShare = true
+    void (async () => {
+      try {
+        const response = await fetch(url, { signal: controller.signal })
+        if (!response.ok) return
+        const file = new File([await response.blob()], fileName, { type: 'image/png' })
+        if (!controller.signal.aborted && navigator.canShare({ files: [file] })) shareableImage = { url, file }
+      } catch {
+        // The download link remains available when the file cannot be shared.
+      } finally {
+        if (!controller.signal.aborted) preparingShare = false
+      }
+    })()
+    return () => controller.abort()
+  })
+
+  async function shareImage() {
+    if (!shareableImage || shareableImage.url !== imageUrl || sharingImage) return
+    sharingImage = true
+    try {
+      await navigator.share({ files: [shareableImage.file] })
+    } catch (cause) {
+      if (!(cause instanceof DOMException && cause.name === 'AbortError')) shareableImage = undefined
+    } finally {
+      sharingImage = false
+    }
+  }
 
   function message(cause: unknown) {
     return cause instanceof Error ? cause.message : 'เกิดข้อผิดพลาด กรุณาลองใหม่'
@@ -58,13 +102,20 @@
           options: packingOptions(variant, item.quantity, item.unit),
         }
       })
-      editedText = label.record?.text ?? null
+      const saved = label.record
+      editedText = saved?.textMode === 'manual' ? saved.text : null
+      legacyText = saved && !saved.textMode ? saved.text : null
       if (needsPickup) void loadTimes()
     } catch (cause) {
       error = message(cause)
     } finally {
       loading = false
     }
+  }
+
+  function useItemText() {
+    editedText = null
+    legacyText = null
   }
 
   function packingOptions(variant: string, quantity: number, unit = 'ชิ้น') {
@@ -115,26 +166,42 @@
 
   async function generate(event: SubmitEvent) {
     event.preventDefault()
-    if (!canGenerate || generating || !label) return
+    if (!canGenerate || generating || checkingLabel || !label) return
     generating = true
     error = ''
+    generationError = ''
     feedback = ''
     try {
       const generated = await shippingLabelService.generate(order, {
         lines: lines.map(line => ({ ...line })), text,
+        textMode: editedText !== null ? 'manual' : legacyText === null ? 'automatic' : undefined,
         pickup: needsPickup ? { date, time } : undefined,
       }, label.hasPdf || label.arranged ? 'read-label' : 'arrange')
       label = { ...label, arranged: true, hasPdf: true, record: generated }
-      feedback = 'ใบปะหน้าพร้อมพิมพ์'
-      onChanged(true)
+      onChanged(true, generated.lineDelivered === true || generated.lineDelivery === 'accepted')
+      if (generated.lineDelivery === 'accepted') {
+        dialog.close()
+        onLineSent()
+      }
     } catch (cause) {
-      error = message(cause)
-      const updated = await shippingLabelService.get(order).catch(() => undefined)
-      if (updated) label = updated
-      if (needsPickup) void loadTimes()
-      if (label?.record) onChanged(label.hasPdf)
+      generationError = message(cause)
+      await refreshLabelStatus()
     } finally {
       generating = false
+    }
+  }
+
+  async function refreshLabelStatus() {
+    if (checkingLabel) return
+    checkingLabel = true
+    try {
+      const updated = await shippingLabelService.get(order).catch(() => undefined)
+      if (updated) label = updated
+      if (updated && imageUrl) generationError = ''
+      if (needsPickup) void loadTimes()
+      if (label?.record) onChanged(label.hasPdf, label.record.lineDelivered === true || label.record.lineDelivery === 'accepted')
+    } finally {
+      checkingLabel = false
     }
   }
 
@@ -185,12 +252,12 @@
 
 <dialog
   bind:this={dialog}
-  class="m-auto max-h-[min(90dvh,58rem)] w-[calc(100%_-_1rem)] max-w-4xl overflow-y-auto rounded-2xl bg-white text-slate-950 backdrop:bg-slate-950/45"
+  class="m-auto max-h-[min(90dvh,58rem)] w-[calc(100%_-_1rem)] max-w-4xl flex-col overflow-hidden rounded-2xl bg-white text-slate-950 open:flex backdrop:bg-slate-950/45"
   aria-labelledby="shipping-label-title"
   onclose={onClose}
   oncancel={(event) => { if (generating) event.preventDefault() }}
 >
-  <header class="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
+  <header class="flex shrink-0 items-start justify-between gap-4 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
     <div>
       <h2 id="shipping-label-title" class="text-lg font-bold">ใบปะหน้าพัสดุ</h2>
       <p class="mt-1 break-all text-sm text-slate-700">{order.orderId}{label ? ` · ${carrierNames[label.carrier]}` : ''}</p>
@@ -206,8 +273,8 @@
       <button type="button" class="min-h-11 rounded-lg border border-slate-300 px-4 text-sm" onclick={load}>โหลดใหม่</button>
     </div>
   {:else}
-    <form onsubmit={generate}>
-      <div class="grid gap-5 px-4 py-4 sm:px-6 lg:grid-cols-2">
+    <form class="flex min-h-0 flex-col" onsubmit={generate}>
+      <div class="grid min-h-0 gap-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 lg:grid-cols-2">
         <fieldset class="min-w-0 space-y-4 disabled:opacity-75" disabled={generating}>
           <legend class="mb-2 font-semibold">รายการสินค้า</legend>
           {#if localState?.imageUrls.length}
@@ -226,14 +293,41 @@
             {@const item = order.items[index]}
             <section class="space-y-2 border-b border-slate-200 pb-4 last:border-b-0">
               {#if item}
-                <div class="flex items-start gap-2">
-                  {#if item.imageUrl}<img src={item.imageUrl} alt="" class="size-11 rounded object-cover" loading="lazy" />{/if}
-                  <p class="min-w-0 break-words text-sm text-slate-700">{item.productName}<br />ตัวเลือกเดิม {item.variant || 'ไม่มี'} · {item.quantity} {item.unit ?? 'ชิ้น'}</p>
+                {@const replacement = replacementFor(order.items, index, localState?.variantChanges ?? [])}
+                {@const originalVariant = item.variantOptions?.map(({ label, value }) => `${label} ${value}`).join(' · ') || item.variant || 'ไม่มีตัวเลือก'}
+                <div class="space-y-2.5">
+                  <div class="flex items-start gap-3">
+                    {#if item.imageUrl}
+                      <div class="w-12 shrink-0 overflow-hidden rounded-md border border-slate-200 bg-white">
+                        <img src={item.imageUrl} alt="" class="block size-12 object-contain" loading="lazy" />
+                        {#if replacement}<p class="bg-slate-100 text-center text-xs text-slate-700">รูปเดิม</p>{/if}
+                      </div>
+                    {/if}
+                    <p class="min-w-0 self-center text-sm font-semibold leading-snug text-slate-950 [overflow-wrap:anywhere]">{item.productName}</p>
+                  </div>
+                  <dl class="grid grid-cols-[minmax(0,1fr)_auto] overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
+                    <div class="min-w-0 px-3 py-2 [overflow-wrap:anywhere]">
+                      <dt class="text-xs font-medium text-slate-600">ตัวเลือกสินค้า</dt>
+                      <dd class="mt-0.5 text-sm">
+                        {#if replacement}
+                          <span class="block text-xs text-slate-600">เดิม <s>{originalVariant}</s></span>
+                          <span class="mt-0.5 block font-semibold text-red-800">เปลี่ยนเป็น {replacement}</span>
+                        {:else}
+                          <span class="font-medium text-slate-950">{originalVariant}</span>
+                        {/if}
+                      </dd>
+                    </div>
+                    <div class="max-w-28 border-l border-slate-200 px-3 py-2 text-center [overflow-wrap:anywhere]">
+                      <dt class="text-xs font-medium text-slate-600">จำนวนที่สั่ง</dt>
+                      <dd class="mt-0.5 text-sm font-semibold tabular-nums text-slate-950">{item.quantity} {item.unit ?? 'ชิ้น'}</dd>
+                    </div>
+                  </dl>
                 </div>
               {/if}
               <label class="grid gap-1 text-sm font-medium">
                 ชื่อสำหรับคนแพ็ค
-                <input class="field" bind:value={line.name} required maxlength={200} />
+                <textarea class="field py-2" bind:value={line.name} required maxlength={200} rows={2}
+                  oninput={useItemText}></textarea>
               </label>
               {#if item?.productId}
                 <button type="button" class="min-h-9 text-sm font-semibold text-primary-600 hover:underline disabled:opacity-60" disabled={savingName !== null || !line.name.trim()} onclick={() => remember(index)}>
@@ -242,7 +336,8 @@
               {/if}
               <label class="grid gap-1 text-sm font-medium">
                 ตัวเลือกและจำนวน
-                <textarea class="field py-2" bind:value={line.options} maxlength={300} rows={2}></textarea>
+                <textarea class="field py-2" bind:value={line.options} maxlength={300} rows={2}
+                  oninput={useItemText}></textarea>
               </label>
             </section>
           {/each}
@@ -254,8 +349,11 @@
             <textarea id="shipping-label-text" class="field mt-2 min-h-42 py-2" rows={7} value={text} maxlength={4000}
               disabled={generating} oninput={(event) => editedText = event.currentTarget.value}></textarea>
             {#if editedText !== null}
+              <p class="mt-1 text-xs text-slate-600">กำลังใช้ข้อความที่จัดเอง การแก้ช่องรายสินค้าจะกลับไปใช้ข้อความจากรายการสินค้า</p>
+            {/if}
+            {#if editedText !== null || (legacyText !== null && legacyText !== suggestedText)}
               <button type="button" class="min-h-10 text-sm font-semibold text-primary-600 hover:underline" disabled={generating}
-                onclick={() => editedText = null}>สร้างข้อความใหม่จากรายการสินค้า</button>
+                onclick={useItemText}>สร้างข้อความใหม่จากรายการสินค้า</button>
             {/if}
           </div>
 
@@ -290,23 +388,48 @@
               <a href={imageUrl} target="_blank" rel="noreferrer" aria-label="เปิดภาพใบปะหน้าขนาดจริง">
                 <img src={imageUrl} alt="ตัวอย่างใบปะหน้าพัสดุ" class="mx-auto max-h-96 object-contain" />
               </a>
+              {#if shareableImage?.url === imageUrl}
+                <a href={downloadUrl} download={`${order.orderId}.png`}
+                  class="mt-1 inline-flex min-h-11 items-center text-sm font-semibold text-slate-700 underline underline-offset-2">ดาวน์โหลดไฟล์</a>
+              {/if}
             </figure>
+            {#if record?.lineDelivery === 'accepted'}
+              <p class="text-sm font-medium text-emerald-800" role="status">LINE รับใบปะหน้าแล้ว</p>
+            {:else if record?.lineDelivery === 'failed'}
+              <p class="text-sm text-red-800" role="alert">สร้างใบปะหน้าแล้ว แต่ส่งเข้า LINE ไม่สำเร็จ</p>
+            {/if}
+          {:else if record?.imageVersion && !generating}
+            <p class="text-sm text-slate-600" role="status">กดสร้างรูปใหม่เพื่ออัปเดตภาพให้ตรงกับข้อความล่าสุด</p>
           {/if}
 
           {#if label.blockReason}<p class="rounded-lg bg-amber-50 p-3 text-sm text-amber-950" role="status">{label.blockReason}</p>{/if}
           {#if error}<p class="rounded-lg bg-red-50 p-3 text-sm text-red-800" role="alert">{error}</p>{/if}
+          {#if generationError}
+            <div class="rounded-lg bg-red-50 px-3 pt-3 text-sm text-red-800">
+              <p role="alert">{generationError}</p>
+              <button type="button" class="min-h-10 font-semibold hover:underline disabled:opacity-60"
+                disabled={generating || checkingLabel} onclick={refreshLabelStatus}>
+                {checkingLabel ? 'กำลังตรวจสถานะ…' : 'ตรวจสถานะใบปะหน้า'}
+              </button>
+            </div>
+          {/if}
           {#if feedback}<p class="text-sm text-emerald-800" role="status">{feedback}</p>{/if}
         </div>
       </div>
-      <footer class="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+      <footer class="grid shrink-0 grid-cols-2 gap-2 border-t border-slate-200 bg-white px-4 py-3 sm:flex sm:flex-wrap sm:justify-end sm:px-6">
         {#if imageUrl}
-          <a href={`${imageUrl}&download=1`} download={`${order.orderId}.png`} class="action inline-flex items-center">ดาวน์โหลด PNG</a>
+          {#if preparingShare || shareableImage?.url === imageUrl}
+            <button type="button" class="action" disabled={preparingShare || sharingImage}
+              onclick={shareImage}>{preparingShare ? 'กำลังเตรียมรูป…' : 'บันทึกรูป'}</button>
+          {:else}
+            <a href={downloadUrl} download={`${order.orderId}.png`} class="action inline-flex items-center justify-center text-center">ดาวน์โหลดรูป</a>
+          {/if}
           <button type="button" class="action" disabled={printing} onclick={print}>{printing ? 'กำลังเปิดหน้าพิมพ์…' : 'พิมพ์'}</button>
         {/if}
-        <button class="action bg-primary-500 text-white hover:bg-primary-600" disabled={!canGenerate || generating || loadingTimes}>
+        <button class="action col-span-2 bg-primary-500 text-white hover:bg-primary-600" disabled={!canGenerate || generating || checkingLabel || loadingTimes}>
           {generating ? 'กำลังทำใบปะหน้า…'
-            : label.hasPdf ? 'สร้าง PNG ใหม่'
-            : label.arranged ? 'รับใบจาก Shopee และสร้าง PNG'
+            : label.hasPdf ? 'สร้างรูปใหม่พร้อมส่งไลน์'
+            : label.arranged ? 'รับใบจาก Shopee และสร้างรูป'
             : label.carrier === 'express' ? 'ยืนยันนัดรับและทำใบปะหน้า'
             : 'ยืนยัน Drop Off และทำใบปะหน้า'}
         </button>

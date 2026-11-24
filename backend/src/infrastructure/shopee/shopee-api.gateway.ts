@@ -264,10 +264,14 @@ export class ShopeeApiGateway implements OrderGateway {
     return { toShip: 0, toShipUnprocessed: 0, toShipProcessed: 0 }
   }
 
-  async fetchAll(): Promise<ScrapeResult> {
+  fetchAll(): Promise<ScrapeResult> {
+    return this.auth.runInSession(() => this.fetchOrders())
+  }
+
+  private async fetchOrders(): Promise<ScrapeResult> {
     const page = this.auth.getPage()
-    if (!page) {
-      console.log('No browser page — cannot fetch')
+    if (!page || !this.auth.isActive()) {
+      console.log('No active Shopee session — cannot fetch')
       return EMPTY_RESULT
     }
 

@@ -1,14 +1,27 @@
 import type { AuthGateway } from '../domain/ports.js'
 
 export class CheckAuthUseCase {
+  private checking?: Promise<{ loggedIn: boolean }>
+  private verifying = false
+
   constructor(
     private auth: AuthGateway,
     private username: string,
     private password: string,
   ) {}
 
-  async execute(): Promise<{ loggedIn: boolean }> {
-    // Always launch browser — needed for API calls via page.evaluate()
+  execute(): Promise<{ loggedIn: boolean }> {
+    if (this.checking) return this.checking
+    if (this.auth.isActive()) return Promise.resolve({ loggedIn: true })
+    if (this.verifying) return Promise.resolve({ loggedIn: false })
+
+    this.checking = this.auth.runInSession(() => this.check()).finally(() => {
+      this.checking = undefined
+    })
+    return this.checking
+  }
+
+  private async check(): Promise<{ loggedIn: boolean }> {
     if (!this.auth.isActive()) {
       await this.auth.launch()
     }
@@ -19,8 +32,13 @@ export class CheckAuthUseCase {
 
       if (result.needsVerification) {
         console.log('Verification required — waiting in background...')
-        this.auth.waitForVerification().then((vResult) => {
+        this.verifying = true
+        void this.auth.waitForVerification().then((vResult) => {
           if (vResult.success) console.log('Verification successful')
+        }).catch(() => {
+          console.warn('Shopee verification was interrupted')
+        }).finally(() => {
+          this.verifying = false
         })
       }
     }

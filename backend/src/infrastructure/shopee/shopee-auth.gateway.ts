@@ -2,7 +2,6 @@ import { chromium, type BrowserContext, type Page } from 'playwright'
 import type { AuthGateway, AuthResult } from '../../domain/ports.js'
 import path from 'path'
 import fs from 'fs'
-import { execSync } from 'child_process'
 
 const SELLER_CENTRE_URL = 'https://seller.shopee.co.th'
 const LOGIN_URL = `${SELLER_CENTRE_URL}/account/signin`
@@ -14,6 +13,8 @@ export class ShopeeAuthGateway implements AuthGateway {
   private loggedIn = false
   private _cookies: string = ''
   private cookiesFilePath: string
+  private sessionQueue = Promise.resolve()
+  private stopping = false
 
   constructor(private profileDir: string) {
     this.cookiesFilePath = path.join(path.dirname(profileDir), `cookies-${path.basename(profileDir)}.json`)
@@ -21,6 +22,16 @@ export class ShopeeAuthGateway implements AuthGateway {
   }
 
   getPage(): Page | null { return this.page }
+
+  runInSession<T>(task: () => Promise<T>): Promise<T> {
+    if (this.stopping) return Promise.reject(new Error('Shopee browser is shutting down'))
+    const result = this.sessionQueue.then(() => {
+      if (this.stopping) throw new Error('Shopee browser is shutting down')
+      return task()
+    })
+    this.sessionQueue = result.then(() => undefined, () => undefined)
+    return result
+  }
 
   // ===================== COOKIES FILE =====================
 
@@ -52,36 +63,18 @@ export class ShopeeAuthGateway implements AuthGateway {
   // ===================== BROWSER / AUTH =====================
 
   async launch() {
-    await this.close()
+    await this.closeContext()
     const headless = process.env.HEADLESS !== 'false'
 
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        this.context = await chromium.launchPersistentContext(this.profileDir, {
-          headless,
-          args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
-          viewport: { width: 1280, height: 800 },
-          userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-          locale: 'th-TH',
-        })
-        this.page = this.context.pages()[0] || await this.context.newPage()
-        console.log(`Browser launched (attempt ${attempt}, headless: ${headless})`)
-        break
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : ''
-        console.error(`Launch attempt ${attempt} failed:`, msg)
-        if (msg.includes('ProcessSingleton') || msg.includes('profile directory')) {
-          try { execSync('pkill -f "Google Chrome for Testing.*browser-profile" 2>/dev/null || true') } catch { /* */ }
-          const lockFile = path.join(this.profileDir, 'SingletonLock')
-          if (fs.existsSync(lockFile)) fs.rmSync(lockFile)
-          await new Promise((r) => setTimeout(r, 2000))
-        } else {
-          throw err
-        }
-      }
-    }
-
-    if (!this.context) throw new Error('Failed to launch browser after retries')
+    this.context = await chromium.launchPersistentContext(this.profileDir, {
+      headless,
+      args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
+      viewport: { width: 1280, height: 800 },
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      locale: 'th-TH',
+    })
+    this.page = this.context.pages()[0] || await this.context.newPage()
+    console.log(`Browser launched (headless: ${headless})`)
     await this.checkExistingSession()
   }
 
@@ -191,24 +184,18 @@ export class ShopeeAuthGateway implements AuthGateway {
   // ===================== STATE =====================
 
   isActive(): boolean {
-    if (this.loggedIn && this._cookies) return true
-    if (this.loggedIn && this.context) {
-      try {
-        if (this.context.pages().length === 0) { this.reset(); return false }
-        return true
-      } catch { this.reset(); return false }
-    }
-    return false
-  }
-
-  private reset() {
-    this.context = null
-    this.page = null
-    this.loggedIn = false
-    this._cookies = ''
+    return !this.stopping && this.loggedIn && !!this.page && !this.page.isClosed()
+      && !this.page.url().startsWith(LOGIN_URL)
   }
 
   async close() {
+    this.stopping = true
+    await this.sessionQueue
+    await this.closeContext()
+  }
+
+  private async closeContext() {
+    this.loggedIn = false
     if (this.context) {
       await this.context.close().catch(() => {})
       this.context = null

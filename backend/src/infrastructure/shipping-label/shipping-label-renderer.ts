@@ -11,7 +11,7 @@ const maxPdfBytes = 12 * 1024 * 1024
 const thaiFont = ['Noto Sans Thai', 'Sukhumvit Set', 'Loma'].find(font => GlobalFonts.has(font))
 const pdfjsDir = path.dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
 const pickupHeader = ['นัดรับ', 'ไรเดอร์มารับ']
-const dayColors = ['#dc2031', '#cf8500', '#db2574', '#16803f', '#d65b09', '#087ac8', '#863bc7']
+const dayColors = ['#db6b76', '#d9ab38', '#e07b9f', '#58b07e', '#e38f4d', '#57a0d6', '#a67bd4']
 const thaiDay = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'Asia/Bangkok' })
 const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
@@ -38,7 +38,7 @@ export class ShippingLabelRenderer {
     return { widthMm: layout.width * 25.4 / 72, heightMm: layout.height * 25.4 / 72 }
   }
 
-  async render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, createdAt: string) {
+  async render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, renderedAt: string) {
     const { canvas, width, height, top, bottom } = await this.readPage(pdf, orderId)
     const context = canvas.getContext('2d')
     const lines = this.layout(canvas, text, carrier, width - 56, bottom - top)
@@ -46,7 +46,7 @@ export class ShippingLabelRenderer {
     context.scale(canvas.width / width, canvas.height / height)
     context.textAlign = 'center'
     context.textBaseline = 'alphabetic'
-    context.fillStyle = carrier === 'express' ? '#d41f2e' : dayColors[weekdays.indexOf(thaiDay.format(new Date(createdAt)))]
+    context.fillStyle = carrier === 'express' ? '#d41f2e' : dayColors[weekdays.indexOf(thaiDay.format(new Date(renderedAt)))]
     for (const line of lines.reverse()) {
       context.font = line.font
       context.fillText(line.text, width / 2, y - line.descent)

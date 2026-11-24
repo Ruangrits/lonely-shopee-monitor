@@ -14,12 +14,23 @@ services:
       - POLLING_INTERVAL=${POLLING_INTERVAL:-300}
       - DATA_DIR=/app/data
       - IMAGE_DIR=/app/image-verify
+      - SHIPPING_LABEL_DIR=/app/packing-storage/shipping-labels
+      - PACKING_PRODUCT_NAMES_DIR=/app/packing-storage/packing-product-names
+      - LINE_CHANNEL_SECRET=${LINE_CHANNEL_SECRET:-}
+      - LINE_CHANNEL_ACCESS_TOKEN=${LINE_CHANNEL_ACCESS_TOKEN:-}
+      - LINE_TARGET_ID=${LINE_TARGET_ID:-}
+      - LINE_PUBLIC_BASE_URL=${LINE_PUBLIC_BASE_URL:-https://mnt-api.lonelyofficial.com}
       - HEADLESS=false
     volumes:
       - shopee-data:/app/data
       - type: bind
         source: ${NAS_IMAGE_DIR:-/Volumes/public/lonely-monitor/image-verify}
         target: /app/image-verify
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NAS_PACKING_STORAGE_DIR:-/Volumes/public/lonely-monitor}
+        target: /app/packing-storage
         bind:
           create_host_path: false
     restart: unless-stopped

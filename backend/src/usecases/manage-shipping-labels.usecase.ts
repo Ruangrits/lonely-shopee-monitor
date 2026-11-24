@@ -3,7 +3,7 @@ import type { Order, OrderShipping } from '../domain/entities.js'
 import type { OrderGateway } from '../domain/ports.js'
 import {
   ShippingLabelError, type ShippingLabelDocument, type ShippingLabelDraft, type ShippingLabelGateway,
-  type ShippingLabelIntent, type ShippingLabelRecord, type ShippingLabelRendererPort, type ShippingLabelStorePort,
+  type ShippingLabelIntent, type ShippingLabelLinePort, type ShippingLabelRecord, type ShippingLabelRendererPort, type ShippingLabelStorePort,
 } from '../domain/shipping-label.js'
 import type { FetchOrdersUseCase } from './fetch-orders.usecase.js'
 
@@ -21,12 +21,19 @@ export class ManageShippingLabelsUseCase {
     private accounts: Map<string, ShippingAccount>,
     private store: ShippingLabelStorePort,
     private renderer: ShippingLabelRendererPort,
+    private line?: ShippingLabelLinePort,
   ) {}
 
   list() {
     return this.store.list([...this.accounts.keys()]).map(record => ({
       ...record.order, accountId: record.accountId, accountName: this.account(record.accountId).name, platform: 'shopee',
     }))
+  }
+
+  lineDeliveries() {
+    return this.store.list([...this.accounts.keys()])
+      .filter(record => record.lineDelivered || record.lineDelivery === 'accepted')
+      .map(({ accountId, order }) => ({ accountId, orderId: order.orderId }))
   }
 
   get(accountId: string, orderId: string): ShippingLabelDocument {
@@ -67,10 +74,10 @@ export class ManageShippingLabelsUseCase {
     this.store.rememberName(accountId, productId, name)
   }
 
-  imagePath(accountId: string, orderId: string) {
+  imagePath(accountId: string, orderId: string, version?: string) {
     this.account(accountId)
     const record = this.store.get(accountId, orderId)
-    if (!record?.imageVersion) {
+    if (!record?.imageVersion || (version !== undefined && record.imageVersion !== version)) {
       throw new ShippingLabelError('ยังไม่มีไฟล์ใบปะหน้าสำหรับออเดอร์นี้', 404)
     }
     return this.store.artifactPath(accountId, orderId, 'png')
@@ -96,6 +103,8 @@ export class ManageShippingLabelsUseCase {
         ...saved, ...draft, accountId, order,
         pickup: draft.pickup ?? saved?.pickup,
         imageVersion: undefined,
+        lineDelivery: undefined,
+        lineDelivered: saved?.lineDelivery === 'accepted' ? true : saved?.lineDelivered,
       }
       this.store.save(record)
       if (!hasPdf) {
@@ -132,16 +141,31 @@ export class ManageShippingLabelsUseCase {
         this.store.save(record)
       }
 
-      const firstCreatedAt = saved?.firstCreatedAt ?? new Date().toISOString()
+      const renderedAt = new Date().toISOString()
+      const firstCreatedAt = saved?.firstCreatedAt ?? renderedAt
       const rendered = await this.renderer.render(
-        this.store.readPdf(accountId, orderId), orderId, shipping.carrier, draft.text, firstCreatedAt,
+        this.store.readPdf(accountId, orderId), orderId, shipping.carrier, draft.text, renderedAt,
       )
-      const complete = {
-        ...record, firstCreatedAt, imageVersion: randomUUID(),
+      const imageVersion = randomUUID()
+      const complete: ShippingLabelRecord = {
+        ...record, firstCreatedAt, imageVersion,
         widthMm: rendered.widthMm, heightMm: rendered.heightMm,
       }
       this.store.saveImage(accountId, orderId, rendered.image)
       this.store.save(complete)
+      if (this.line?.sendingEnabled) {
+        complete.lineDelivery = 'failed'
+        try {
+          if (rendered.image.length > 10_000_000) throw new Error('PNG exceeds LINE size limit')
+          await this.line.sendImage(accountId, orderId, imageVersion)
+          complete.lineDelivery = 'accepted'
+          complete.lineDelivered = true
+        } catch {
+          console.warn('Automatic LINE label delivery failed:', accountId, orderId)
+        }
+        try { this.store.save(complete) }
+        catch { console.warn('Could not save LINE delivery status:', accountId, orderId) }
+      }
       return complete
     } finally {
       this.running.delete(key)

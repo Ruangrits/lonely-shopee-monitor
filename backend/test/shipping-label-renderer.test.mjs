@@ -53,3 +53,24 @@ test('renderer draws clipped PDF content and applies print resolution without lo
   assert.ok(gapMm >= 1.5 && gapMm <= 3.2, `Expected the text to sit close above the table border, got ${gapMm} mm`)
   await assert.rejects(renderer.checkDocument(labelPdf(), 'DIFFERENTORDER'), /ไม่ตรง/)
 })
+
+test('standard labels change ink color at midnight in Bangkok', async () => {
+  const renderer = new ShippingLabelRenderer()
+  const pdf = labelPdf()
+  for (const [carrier, date, expected] of [
+    ['spx', '2026-11-23T16:59:00Z', [207, 133, 0]],
+    ['spx', '2026-11-23T17:00:00Z', [219, 37, 116]],
+    ['flash', '2026-11-23T17:00:00Z', [219, 37, 116]],
+  ]) {
+    const { image } = await renderer.render(pdf, orderId, carrier, 'ชุดไทย', date)
+    const raster = await loadImage(image)
+    const canvas = createCanvas(raster.width, raster.height)
+    const context = canvas.getContext('2d')
+    context.drawImage(raster, 0, 0)
+    const footer = Math.round(767 * raster.height / 842)
+    const { data } = context.getImageData(600, footer - 150, 1200, 150)
+    assert.ok(data.some((red, index) => index % 4 === 0 && red === expected[0]
+      && data[index + 1] === expected[1] && data[index + 2] === expected[2]),
+    `Expected ${carrier} ink color ${expected.join(',')} at ${date}`)
+  }
+})

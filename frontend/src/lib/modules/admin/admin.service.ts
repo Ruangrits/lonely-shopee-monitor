@@ -65,12 +65,6 @@ export const adminService = {
       .deserialize<unknown, void>(() => Either.Right(undefined)).toFuture()
   },
 
-  /** Delete admin_completed entries older than 30 days */
-  cleanup(): Future<unknown, { deleted: number }> {
-    return client.post('/api/order-states/cleanup').withBody('{}').fetch().readToJson()
-      .deserialize<unknown, { deleted: number }>((j) => Either.Right(j as { deleted: number })).toFuture()
-  },
-
   /** Upload images for an order, returns relative paths usable as /api/images/{path} */
   async uploadImages(orderId: string, files: File[]): Promise<{ imageUrls: string[] }> {
     const formData = new FormData()

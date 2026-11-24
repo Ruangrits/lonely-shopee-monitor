@@ -2,7 +2,6 @@
   import { onMount, onDestroy } from 'svelte'
   import { shopeeOrderService } from '$lib/core/services/shopee-order-service'
   import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
-  import { adminService } from './admin.service'
   import { shippingLabelService } from './shipping-label.service'
   import type { Order } from '$lib/modules/dashboard/data'
   import type { LocalOrderState } from '$lib/modules/order-processing/data'
@@ -13,6 +12,8 @@
 
   interface OrderEntry { order: Order; localState: LocalOrderState | null }
 
+  const showCompletedTab = false
+
   let loggedIn = $state(false)
   let loading = $state(true)
   let initError = $state('')
@@ -20,19 +21,19 @@
   let shopeeOrders = $state<Order[]>([])
   let localStates = $state<LocalOrderState[]>([])
   let archivedOrders = $state<Order[]>([])
+  let lineDeliveredOrders = $state(new Set<string>())
   let activeTab = $state<'pending' | 'with_stock' | 'no_stock' | 'admin_completed'>('pending')
   let selectedEntry = $state<OrderEntry | null>(null)
   let labelEntry = $state<OrderEntry | null>(null)
   let syncing = $state(false)
-  let cleaning = $state(false)
   let lastSyncedAt = $state('')
   let syncError = $state('')
-  let toastMsg = $state('')
-  let toastTimer: ReturnType<typeof setTimeout> | null = null
   let syncInterval: ReturnType<typeof setInterval> | null = null
+  let lineSentOrderId = $state('')
+  let lineToastTimeout: ReturnType<typeof setTimeout> | undefined
 
   const stateMap = $derived(new Map(localStates.map(s => [s.orderId, s])))
-  const orderKey = (order: Order) => `${order.accountId ?? ''}/${order.orderId}`
+  const orderKey = (order: Pick<Order, 'accountId' | 'orderId'>) => `${order.accountId ?? ''}/${order.orderId}`
 
   const pendingOrders = $derived(
     shopeeOrders
@@ -77,24 +78,33 @@
     : adminCompletedOrders
   )
 
-  function showToast(msg: string) {
-    toastMsg = msg
-    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
-    toastTimer = setTimeout(() => { toastMsg = '' }, 3000)
-  }
-
   async function updateArchive() {
+    if (!showCompletedTab) return
     const orders = await shippingLabelService.list().catch(() => undefined)
     if (orders) archivedOrders = orders
   }
 
-  function labelChanged(order: Order, hasPdf: boolean) {
+  async function updateLineDeliveries() {
+    const deliveries = await shippingLabelService.lineDeliveries().catch(() => undefined)
+    if (deliveries) {
+      lineDeliveredOrders = new Set([...lineDeliveredOrders, ...deliveries.map(orderKey)])
+    }
+  }
+
+  function labelChanged(order: Order, hasPdf: boolean, lineDelivered: boolean) {
+    if (lineDelivered) lineDeliveredOrders = new Set([...lineDeliveredOrders, orderKey(order)])
     if (hasPdf) {
       shopeeOrders = shopeeOrders.map(current => orderKey(current) === orderKey(order) && current.shipping
         ? { ...current, shipping: { ...current.shipping, arranged: true }, status: 'ดำเนินการแล้ว' }
         : current)
     }
     void updateArchive()
+  }
+
+  function showLineSentToast(orderId: string) {
+    clearTimeout(lineToastTimeout)
+    lineSentOrderId = orderId
+    lineToastTimeout = setTimeout(() => { lineSentOrderId = '' }, 3000)
   }
 
   async function sync() {
@@ -108,44 +118,27 @@
       // Load local order states in parallel (fast)
       const statesPromise = orderProcessingService.getOrderStates().promise
 
-      const [ordersResult, statesResult] = await Promise.all([refreshPromise, statesPromise, updateArchive()])
+      const [ordersResult, statesResult] = await Promise.all([refreshPromise, statesPromise, updateArchive(), updateLineDeliveries()])
 
       if (ordersResult.isRight) {
         const data = ordersResult.getRight()
-        const orders = (data.accounts ?? []).flatMap(acc =>
+        const accounts = data.accounts ?? []
+        const orders = accounts.flatMap(acc =>
           acc.toShipOrders.map(o => ({ ...o, accountId: acc.accountId, accountName: acc.accountName, platform: acc.platform }))
         )
         shopeeOrders = [...new Map(orders.map(order => [orderKey(order), order])).values()]
+        lastSyncedAt = accounts.map(account => account.scrapedAt).sort()[0] ?? ''
         console.log('[Admin] refreshOrders OK — orders:', shopeeOrders.length)
       } else {
         console.warn('[Admin] refreshOrders failed (Left)', ordersResult)
         syncError = 'ดึงออเดอร์จาก Shopee ไม่สำเร็จ'
       }
       if (statesResult.isRight) localStates = statesResult.getRight()
-      if (ordersResult.isRight || statesResult.isRight) lastSyncedAt = new Date().toISOString()
     } catch (e) {
       console.error('[Admin] sync threw:', e)
       syncError = 'เชื่อมต่อ backend ไม่ได้'
     } finally {
       syncing = false
-    }
-  }
-
-  async function runCleanup() {
-    if (syncing || cleaning) return
-    cleaning = true
-    try {
-      const result = await adminService.cleanup().promise
-      if (result.isRight) {
-        const { deleted } = result.getRight()
-        showToast(`ลบ ${deleted} รายการเก่าแล้ว`)
-        if (deleted > 0) {
-          const statesResult = await orderProcessingService.getOrderStates().promise
-          if (statesResult.isRight) localStates = statesResult.getRight()
-        }
-      }
-    } finally {
-      cleaning = false
     }
   }
 
@@ -187,7 +180,7 @@
 
   onDestroy(() => {
     if (syncInterval) { clearInterval(syncInterval); syncInterval = null }
-    if (toastTimer) { clearTimeout(toastTimer); toastTimer = null }
+    clearTimeout(lineToastTimeout)
   })
 </script>
 
@@ -202,7 +195,7 @@
   <div class="flex items-center justify-center min-h-screen">
     <div class="max-w-md p-6 bg-white rounded-xl shadow-lg text-center">
       <div class="flex flex-col gap-4">
-        <div class="text-lg font-bold text-grey-400">Admin จัดการออเดอร์</div>
+        <h1 class="text-lg font-bold text-slate-950">ออเดอร์และการจัดส่ง</h1>
         <div class="p-3 bg-danger-50 text-danger-200 rounded-lg text-sm">{initError}</div>
         <div class="text-xs text-grey-200">
           ตั้งค่า SHOPEE_USERNAME และ SHOPEE_PASSWORD ในไฟล์ backend/.env แล้ว restart backend
@@ -214,49 +207,57 @@
 
 <div class="min-h-screen bg-grey-50">
 
-  <!-- Sticky header -->
-  <div class="bg-white border-b border-grey-100 px-4 py-3 flex justify-between items-center gap-2 sticky top-0 z-10">
-    <div>
-      <h1 class="text-base font-bold text-grey-400">Admin จัดการออเดอร์</h1>
+  <header class="sticky top-0 z-10 border-b border-slate-200 bg-white">
+    <div class="mx-auto max-w-3xl px-3 py-3 sm:px-5 sm:py-4 lg:px-3 lg:py-5">
+      <div class="flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h1 class="text-lg font-bold leading-tight text-slate-950 sm:text-2xl">ออเดอร์และการจัดส่ง</h1>
+          {#if lastSyncedAt}
+            <p class="mt-1 text-xs leading-snug text-slate-600" role="status">
+              อัปเดตล่าสุด <time datetime={lastSyncedAt} class="tabular-nums">{formatTime(lastSyncedAt)} น.</time>
+            </p>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-primary-500 px-3 text-sm font-semibold text-white hover:bg-[#b0174a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:bg-slate-100 disabled:text-slate-600 sm:px-4"
+          onclick={sync}
+          disabled={syncing}
+          aria-busy={syncing}
+          aria-label={syncing ? 'กำลังโหลดออเดอร์…' : 'โหลดออเดอร์ล่าสุด'}
+        >
+          <span class="text-lg leading-none motion-safe:transition-transform" class:motion-safe:animate-spin={syncing} aria-hidden="true">↻</span>
+          <span class="sm:hidden">{syncing ? 'กำลังโหลด…' : 'โหลดล่าสุด'}</span>
+          <span class="hidden sm:inline">{syncing ? 'กำลังโหลดออเดอร์…' : 'โหลดออเดอร์ล่าสุด'}</span>
+        </button>
+      </div>
       {#if syncError}
-        <div class="text-xs text-danger-200 mt-0.5">{syncError}</div>
-      {:else if lastSyncedAt}
-        <div class="text-xs text-grey-200 mt-0.5">อัปเดต: {formatTime(lastSyncedAt)}</div>
+        <p class="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800" role="status">{syncError}</p>
       {/if}
     </div>
-    <div class="flex gap-2 shrink-0">
-      <button
-        class="px-3 py-1.5 text-xs font-semibold text-grey-300 border border-grey-200 rounded-lg hover:bg-grey-50 transition-colors disabled:opacity-50"
-        onclick={runCleanup}
-        disabled={cleaning}
-        aria-label={cleaning ? 'กำลังลบ...' : 'ลบประวัติเก่า'}
-      >
-        {cleaning ? '...' : 'ลบประวัติเก่า'}
-      </button>
-      <button
-        class="px-3 py-1.5 bg-primary-400 hover:bg-primary-500 text-white text-xs font-semibold rounded-lg transition-colors disabled:opacity-50"
-        onclick={sync}
-        disabled={syncing}
-        aria-label={syncing ? 'กำลังซิงก์...' : 'ซิงก์ข้อมูล'}
-        aria-busy={syncing}
-      >
-        {syncing ? '...' : 'Sync'}
-      </button>
+    <div role="status" class="pointer-events-none absolute inset-x-0 top-full mx-auto mt-2 flex max-w-3xl justify-center px-3">
+      {#if lineSentOrderId}
+        <p class="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 text-center text-base font-bold text-white shadow-md sm:w-auto">
+          <span class="material-icons-outlined md-20 shrink-0" aria-hidden="true">check_circle</span>
+          <span>ส่งรูปเข้าไลน์เรียบร้อยแล้ว<span class="sr-only"> ออเดอร์ {lineSentOrderId}</span></span>
+        </p>
+      {/if}
     </div>
+  </header>
+
+  <div class="mx-auto max-w-3xl px-3 pt-3 sm:px-5 sm:pt-4 lg:px-3">
+    <AdminTabFilter
+      {activeTab}
+      pendingCount={pendingOrders.length}
+      withStockCount={withStockOrders.length}
+      noStockCount={noStockOrders.length}
+      adminCompletedCount={showCompletedTab ? adminCompletedOrders.length : undefined}
+      onTabChange={(tab) => activeTab = tab}
+    />
   </div>
 
-  <!-- Tabs -->
-  <AdminTabFilter
-    {activeTab}
-    pendingCount={pendingOrders.length}
-    withStockCount={withStockOrders.length}
-    noStockCount={noStockOrders.length}
-    adminCompletedCount={adminCompletedOrders.length}
-    onTabChange={(tab) => activeTab = tab}
-  />
-
-  <!-- Card list -->
-  <div class="p-3 flex flex-col gap-3 max-w-3xl mx-auto">
+  <div id="admin-order-panel" role="tabpanel" aria-labelledby={`admin-order-tab-${activeTab}`}
+    tabindex={displayedOrders.length ? undefined : 0} class="mx-auto flex max-w-3xl flex-col gap-3 px-3 py-3 sm:px-5 lg:px-3">
     {#if displayedOrders.length === 0}
       <div class="text-center py-16 text-grey-300">
         <div class="text-4xl mb-3">📋</div>
@@ -269,7 +270,8 @@
           onclick={() => selectedEntry = entry}
           aria-label="จัดการออเดอร์ {entry.order.orderId}"
         >
-          <OrderCard order={entry.order} variantChanges={entry.localState?.variantChanges} />
+          <OrderCard order={entry.order} variantChanges={entry.localState?.variantChanges}
+            lineDelivered={lineDeliveredOrders.has(orderKey(entry.order))} adminHeader />
           {#if entry.localState?.reason || entry.localState?.note}
             <div class="w-full bg-white border border-grey-100 rounded-xl px-3 py-2 flex flex-col gap-1">
               {#if entry.localState.reason}
@@ -296,27 +298,26 @@
 
 </div>
 
-<!-- Toast notification -->
-{#if toastMsg}
-  <div class="fixed bottom-6 left-1/2 -translate-x-1/2 bg-grey-400 text-white px-5 py-2.5 rounded-full text-sm font-semibold shadow-lg z-50 whitespace-nowrap">
-    {toastMsg}
-  </div>
-{/if}
-
 <!-- Action Sheet -->
 {#if selectedEntry}
   <AdminActionSheet
     order={selectedEntry.order}
     localState={selectedEntry.localState}
     onClose={() => selectedEntry = null}
-    onUpdated={() => { selectedEntry = null; sync() }}
+    onUpdated={(state) => {
+      selectedEntry = null
+      if (state) localStates = [...localStates.filter(entry => entry.orderId !== state.orderId), state]
+      else void sync()
+    }}
     onLabel={() => { labelEntry = selectedEntry; selectedEntry = null }}
   />
 {/if}
 {#if labelEntry}
   {@const currentLabelEntry = labelEntry}
   <ShippingLabelDialog order={labelEntry.order} localState={labelEntry.localState}
-    onClose={() => labelEntry = null} onChanged={(hasPdf) => labelChanged(currentLabelEntry.order, hasPdf)} />
+    onClose={() => labelEntry = null}
+    onChanged={(hasPdf, lineDelivered) => labelChanged(currentLabelEntry.order, hasPdf, lineDelivered)}
+    onLineSent={() => showLineSentToast(currentLabelEntry.order.orderId)} />
 {/if}
 
 {/if}
