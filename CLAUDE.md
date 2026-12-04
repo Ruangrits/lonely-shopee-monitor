@@ -44,9 +44,10 @@ docker compose logs -f backend     # Follow backend logs
 
 The backend follows Clean Architecture with strict layer separation:
 
-- **`domain/`** — Entities (`Order`, `Account`, `ScrapeResult`) and Ports (interfaces: `AuthGateway`, `OrderGateway`, `CachePort`, `Scheduler`)
-- **`infrastructure/`** — Implementations: Playwright auth (`shopee-auth.gateway.ts`), Shopee API scraper (`shopee-api.gateway.ts`), JSON file cache (`file-cache.ts`), interval scheduler (`interval-scheduler.ts`)
-- **`usecases/`** — Business logic: `CheckAuthUseCase`, `FetchOrdersUseCase`, `ManagePollingUseCase`
+- **`domain/`** — Shared order models and the `PlatformAccount`, `OrderGateway`, and shipping label interfaces
+- **`platforms/shopee/`** — Shopee account configuration, authentication, order mapping, Seller Centre workflow, and label rendering
+- **`infrastructure/`** — Shared storage, scheduling, and LINE messaging
+- **`usecases/`** — Shared order fetch, polling, and label processing
 - **`routes/`** — Express HTTP endpoints (thin layer, delegates to usecases)
 - **`index.ts`** — Bootstrap with manual Dependency Injection; instantiates infrastructure and injects into usecases
 
@@ -56,7 +57,7 @@ Shopee's API requires authenticated browser cookies and anti-bot headers. Rather
 
 ### Multi-Account Support
 
-`index.ts` bootstraps one full set of infrastructure per account. Account 1 uses `SHOPEE_USERNAME`/`SHOPEE_PASSWORD`; Account 2 uses `SHOPEE_USERNAME_2`/`SHOPEE_PASSWORD_2`. Each account gets its own browser profile directory, cache file, and auth gateway. A single `IntervalScheduler` polls all accounts.
+`platforms/shopee/shopee-accounts.ts` builds each configured account and its browser profile. `index.ts` registers the accounts and runs shared polling. For a new marketplace, see the account identity and order state notes in [README.md](README.md#architecture).
 
 ### Frontend
 
@@ -69,16 +70,16 @@ App.svelte → auth check on mount
         └── OrderCard.svelte
 ```
 
-`shopeeOrderService` in `lib/core/services/` handles all HTTP calls to the backend API.
+Shared order models, clients, and display components live in `frontend/src/lib/orders/`. Page-specific state and actions live in `frontend/src/lib/modules/`.
 
 ## Key Files
 
 | File | Purpose |
 |------|---------|
 | `backend/src/index.ts` | DI bootstrap, server startup, graceful shutdown |
-| `backend/src/infrastructure/shopee/shopee-api.gateway.ts` | Shopee order scraping via browser evaluate() |
-| `backend/src/infrastructure/shopee/shopee-auth.gateway.ts` | Playwright login, session persistence, cookie management |
-| `backend/src/usecases/fetch-orders.usecase.ts` | Fetch → compare → cache logic; change detection |
+| `backend/src/platforms/shopee/shopee-api.gateway.ts` | Shopee order fetching and mapping |
+| `backend/src/platforms/shopee/shopee-auth.gateway.ts` | Shopee browser session and authentication |
+| `backend/src/usecases/fetch-orders.usecase.ts` | Fetch orders and retain the latest successful result |
 | `frontend/src/lib/app/App.svelte` | Auth check + root component |
 | `frontend/src/lib/modules/dashboard/Dashboard.svelte` | Main dashboard UI |
 | `docker-compose.yml` | Production orchestration (backend + frontend + volumes) |

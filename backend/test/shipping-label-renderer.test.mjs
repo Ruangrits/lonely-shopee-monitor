@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createCanvas, loadImage } from '@napi-rs/canvas'
-import { ShippingLabelRenderer } from '../dist/infrastructure/shipping-label/shipping-label-renderer.js'
+import { ShopeeShippingLabelRenderer } from '../dist/platforms/shopee/shopee-shipping-label-renderer.js'
 
 const orderId = '261100TEST01'
 
@@ -32,7 +32,7 @@ Q
 }
 
 test('renderer draws clipped PDF content and applies print resolution without losing the measured page size', async () => {
-  const renderer = new ShippingLabelRenderer()
+  const renderer = new ShopeeShippingLabelRenderer()
   const result = await renderer.render(
     labelPdf(), orderId, 'express', 'นัดรับ\nไรเดอร์มารับ\nชุดไทย', '2026-11-23T03:00:00Z',
   )
@@ -55,12 +55,12 @@ test('renderer draws clipped PDF content and applies print resolution without lo
 })
 
 test('standard labels change ink color at midnight in Bangkok', async () => {
-  const renderer = new ShippingLabelRenderer()
+  const renderer = new ShopeeShippingLabelRenderer()
   const pdf = labelPdf()
   for (const [carrier, date, expected] of [
-    ['spx', '2026-11-23T16:59:00Z', [207, 133, 0]],
-    ['spx', '2026-11-23T17:00:00Z', [219, 37, 116]],
-    ['flash', '2026-11-23T17:00:00Z', [219, 37, 116]],
+    ['spx', '2026-11-23T16:59:00Z', [217, 171, 56]],
+    ['spx', '2026-11-23T17:00:00Z', [224, 123, 159]],
+    ['flash', '2026-11-23T17:00:00Z', [224, 123, 159]],
   ]) {
     const { image } = await renderer.render(pdf, orderId, carrier, 'ชุดไทย', date)
     const raster = await loadImage(image)

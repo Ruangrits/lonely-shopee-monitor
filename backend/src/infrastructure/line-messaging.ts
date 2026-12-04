@@ -1,8 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import { ShippingLabelError } from '../domain/shipping-label.js'
+import { lineImageLifetimeSeconds, ShippingLabelError } from '../domain/shipping-label.js'
 
 const destinationPattern = /^[UCR][0-9a-f]{32}$/i
-const linkLifetime = 24 * 60 * 60
 type ImageKind = 'original' | 'preview'
 
 function equal(expected: string, received: unknown) {
@@ -36,6 +35,10 @@ export class LineMessaging {
     return !!(this.secret && this.accessToken && this.publicOrigin && destinationPattern.test(this.target))
   }
 
+  get destinationKey() {
+    return createHmac('sha256', this.secret).update(JSON.stringify([this.target, this.publicOrigin])).digest('hex')
+  }
+
   verifyWebhook(body: Buffer, signature: unknown) {
     return this.webhookEnabled && equal(createHmac('sha256', this.secret).update(body).digest('base64'), signature)
   }
@@ -51,8 +54,8 @@ export class LineMessaging {
       && equal(this.imageSignature(accountId, orderId, version, kind, expires), signature)
   }
 
-  async sendImage(accountId: string, orderId: string, version: string) {
-    const expires = String(Math.floor(Date.now() / 1000) + linkLifetime)
+  async sendImage(accountId: string, orderId: string, version: string, startedAt = Date.now()) {
+    const expires = String(Math.floor(startedAt / 1000) + lineImageLifetimeSeconds)
     const urlFor = (kind: ImageKind) => {
       const url = new URL(`/api/shipping-labels/${encodeURIComponent(accountId)}/${encodeURIComponent(orderId)}/line-image`, this.publicOrigin)
       url.search = new URLSearchParams({ version, kind, expires, signature: this.imageSignature(accountId, orderId, version, kind, expires) }).toString()

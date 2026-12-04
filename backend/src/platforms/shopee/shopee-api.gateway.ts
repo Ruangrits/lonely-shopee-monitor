@@ -1,6 +1,6 @@
 import type { OrderGateway } from '../../domain/ports.js'
-import type { ScrapeResult, Order, OrderItem, OrderSummary, ShippingCarrier } from '../../domain/entities.js'
-import { EMPTY_RESULT, Platform } from '../../domain/entities.js'
+import type { ScrapeResult, Order, OrderItem, OrderSummary } from '../../domain/entities.js'
+import { emptyResult, Platform } from '../../domain/entities.js'
 import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
 
 const SELLER_CENTRE_URL = 'https://seller.shopee.co.th'
@@ -13,7 +13,7 @@ type ApiResponse = { code: number; data: any; message?: string }
 const COLOR_VALUE = /^(?:(?:สี\s*)?(?:ขาว|ดำ|แดง|ฟ้า|น้ำเงิน|กรม(?:ท่า)?|เขียว|เหลือง|ส้ม|ชมพู|ม่วง|น้ำตาล|เทา|ครีม|เบจ|โอรส|ทอง)(?:อ่อน|เข้ม|พาสเทล)?|black|white|red|blue|navy|green|yellow|orange|pink|purple|brown|gr[ae]y|cream|beige)$/iu
 const LETTER_SIZE = /^(?:[2-9]?X[SL]|X{2,3}[SL]|S|M|L)$/i
 
-function shippingCarrier(names: string): ShippingCarrier | undefined {
+function shippingCarrier(names: string): 'spx' | 'flash' | 'express' | undefined {
   if (/express delivery|shp\s*food/i.test(names)) return 'express'
   if (/\bflash\b/i.test(names)) return 'flash'
   if (/\bspx\b|shopee express/i.test(names)) return 'spx'
@@ -71,6 +71,7 @@ export class ShopeeApiGateway implements OrderGateway {
           },
           body: JSON.stringify(body),
           credentials: 'include',
+          signal: AbortSignal.timeout(15_000),
         })
         return res.json()
       },
@@ -89,11 +90,32 @@ export class ShopeeApiGateway implements OrderGateway {
   }
 
   /** Fetch order indexes for a given toShip status (1=unprocessed, 2=processed) */
-  private async getToShipIndexes(orderToShipStatus: number): Promise<Array<Record<string, unknown>>> {
+  private async getToShipIndexes(orderToShipStatus: number): Promise<{ indexes: Array<Record<string, unknown>>; complete: boolean }> {
+    const indexes: Array<Record<string, unknown>> = []
+    const seen = new Set<string>()
+    let total: number | undefined
+    for (let page = 1; page <= 10; page++) {
+      const result = await this.getToShipIndexPage(orderToShipStatus, page)
+      if (!result || (total !== undefined && total !== result.total)) break
+      total = result.total
+      const before = indexes.length
+      for (const index of result.indexes) {
+        const key = JSON.stringify([index.shop_id, index.region_id, index.package_number || index.order_id])
+        if (seen.has(key)) continue
+        seen.add(key)
+        indexes.push(index)
+      }
+      if (indexes.length === total) return { indexes, complete: true }
+      if (total === undefined || indexes.length === before) break
+    }
+    return { indexes, complete: false }
+  }
+
+  private async getToShipIndexPage(orderToShipStatus: number, page: number) {
     const data = await this.browserPost('/api/v3/order/search_order_list_index', {
       order_list_tab: 300,
       entity_type: 1,
-      pagination: { from_page_number: 1, page_number: 1, page_size: 40 },
+      pagination: { from_page_number: page, page_number: 1, page_size: 40 },
       filter: {
         order_to_ship_status: orderToShipStatus,
         fulfillment_type: 0,
@@ -108,12 +130,14 @@ export class ShopeeApiGateway implements OrderGateway {
 
     if (data.code !== 0) {
       console.warn(`  index API error: code=${data.code} (ots=${orderToShipStatus})`)
-      return []
+      return
     }
 
-    const list = data.data?.index_list || []
-    console.log(`  index (ots=${orderToShipStatus}): ${list.length} items, total=${data.data?.pagination?.total || 0}`)
-    return list
+    const indexes = data.data?.index_list || []
+    const count = data.data?.pagination?.total
+    const total = Number.isSafeInteger(count) && count >= 0 ? Number(count) : undefined
+    console.log(`  index (ots=${orderToShipStatus}): ${indexes.length} items, total=${total || 0}`)
+    return { indexes: indexes as Array<Record<string, unknown>>, total }
   }
 
   /** Fetch order cards — supports both package_param_list and order_param_list */
@@ -272,7 +296,7 @@ export class ShopeeApiGateway implements OrderGateway {
     const page = this.auth.getPage()
     if (!page || !this.auth.isActive()) {
       console.log('No active Shopee session — cannot fetch')
-      return EMPTY_RESULT
+      return emptyResult(Platform.Shopee)
     }
 
     console.log('Fetching orders...')
@@ -296,8 +320,8 @@ export class ShopeeApiGateway implements OrderGateway {
 
     // 3) Get card details
     const [unprocessedCards, processedCards] = await Promise.all([
-      this.getOrderCards(unprocessedIdx),
-      this.getOrderCards(processedIdx),
+      this.getOrderCards(unprocessedIdx.indexes),
+      this.getOrderCards(processedIdx.indexes),
     ])
 
     // 4) Parse into orders
@@ -321,6 +345,8 @@ export class ShopeeApiGateway implements OrderGateway {
       platform: Platform.Shopee,
       summary,
       toShipOrders,
+      legacyOwnershipComplete: unprocessedIdx.complete && processedIdx.complete &&
+        unprocessedOrders.length === unprocessedIdx.indexes.length && processedOrders.length === processedIdx.indexes.length,
     }
   }
 }

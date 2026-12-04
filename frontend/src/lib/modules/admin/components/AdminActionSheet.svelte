@@ -1,9 +1,9 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
-  import { replacementFor, variantIdentity, type Order, type VariantChange } from '$lib/modules/dashboard/data'
-  import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
-  import type { LocalOrderState, NoStockReason } from '$lib/modules/order-processing/data'
+  import { formatVariant, replacementFor, variantIdentity, type Order, type VariantChange } from '$lib/orders/order'
+  import { orderProcessingService } from '$lib/orders/order-processing.service'
+  import type { LocalOrderState, NoStockReason } from '$lib/orders/order-state'
   import { adminService } from '../admin.service'
   import AdminImageManagerDialog from './AdminImageManagerDialog.svelte'
 
@@ -52,7 +52,7 @@
       }
     }
     try {
-      await adminService.updateVariants(order.orderId, changes)
+      await adminService.updateVariants(order, changes)
       onUpdated()
     } catch {
       errorMsg = 'บันทึกตัวเลือกไม่สำเร็จ กรุณาลองใหม่'
@@ -101,13 +101,13 @@
       if (note) {
         const payload = { state: 'pending' as const, imageUrls: localState?.imageUrls ?? [], note }
         const result = localState
-          ? await adminService.updateOrderState(order.orderId, payload).promise
-          : await adminService.createOrderState(order.orderId, payload).promise
+          ? await adminService.updateOrderState(order, payload).promise
+          : await adminService.createOrderState(order, payload).promise
         if (result.isRight) onUpdated()
         else errorMsg = 'ดำเนินการไม่สำเร็จ'
       } else {
         if (localState) {
-          const result = await adminService.deleteOrderState(order.orderId).promise
+          const result = await adminService.deleteOrderState(order).promise
           if (result.isRight) onUpdated()
           else errorMsg = 'ดำเนินการไม่สำเร็จ'
         } else {
@@ -129,13 +129,13 @@
       if (note || localState?.imageUrls.length || localState?.variantChanges?.length) {
         const payload = { state: 'pending' as const, imageUrls: localState?.imageUrls ?? [], note }
         const result = localState
-          ? await adminService.updateOrderState(order.orderId, payload).promise
-          : await adminService.createOrderState(order.orderId, payload).promise
+          ? await adminService.updateOrderState(order, payload).promise
+          : await adminService.createOrderState(order, payload).promise
         if (result.isRight) onUpdated()
         else errorMsg = 'ดำเนินการไม่สำเร็จ'
       } else {
         if (localState) {
-          const result = await adminService.deleteOrderState(order.orderId).promise
+          const result = await adminService.deleteOrderState(order).promise
           if (result.isRight) onUpdated()
           else errorMsg = 'ดำเนินการไม่สำเร็จ'
         } else {
@@ -160,8 +160,8 @@
         note: localState?.note,
       }
       const result = localState
-        ? await adminService.updateOrderState(order.orderId, payload).promise
-        : await adminService.createOrderState(order.orderId, payload).promise
+        ? await adminService.updateOrderState(order, payload).promise
+        : await adminService.createOrderState(order, payload).promise
       if (result.isRight) {
         onUpdated()
       } else {
@@ -184,7 +184,7 @@
         imageUrls: localState?.imageUrls ?? [],
         note: newNote.trim() || undefined,
       }
-      const result = await adminService.updateOrderState(order.orderId, payload).promise
+      const result = await adminService.updateOrderState(order, payload).promise
       if (result.isRight) {
         onUpdated()
       } else {
@@ -205,7 +205,7 @@
 
 {#if showImageManager}
   <AdminImageManagerDialog
-    orderId={order.orderId}
+    {order}
     existingImageUrls={evidenceImages}
     markInStock={orderState === 'pending'}
     onSave={(state) => { showImageManager = false; onUpdated(state) }}
@@ -228,13 +228,13 @@
         <div class="w-10 h-1 bg-grey-200 rounded-full"></div>
       </div>
 
-      <!-- Order ID + state label -->
-      <div id="admin-order-actions-title" class={checkingStock ? 'mb-4 text-sm font-semibold text-slate-700' : 'mb-4 text-center text-xs text-grey-300'}>
+      <div id="admin-order-actions-title" class="mb-4 [overflow-wrap:anywhere] {checkingStock ? 'text-sm font-semibold text-slate-700' : 'text-center text-xs text-grey-300'}">
         #{order.orderId}
         {#if orderState === 'pending'}· รอดำเนินการ
         {:else if orderState === 'with_stock'}· มีของ
         {:else if orderState === 'no_stock'}· ไม่มีของ
         {:else}· เสร็จสิ้น{/if}
+        {#if order.buyerName} · <span class="sr-only">ลูกค้า</span> {order.buyerName}{/if}
       </div>
 
       {#if errorMsg}
@@ -242,6 +242,33 @@
       {/if}
 
       {#if mode === 'main'}
+        {#if checkingStock && order.items.length}
+          <section aria-labelledby="admin-stock-items" class="mb-4">
+            <h2 id="admin-stock-items" class="mb-2 text-sm font-semibold text-slate-900">รายการสินค้า</h2>
+            <ul class="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-slate-50 px-3">
+              {#each order.items as item, index}
+                {@const originalVariant = formatVariant(item)}
+                {@const replacement = replacementFor(order.items, index, localState?.variantChanges ?? [])}
+                <li class="py-2.5 text-sm [overflow-wrap:anywhere]">
+                  <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3">
+                    <p class="truncate font-semibold leading-snug text-slate-900" title={item.productName}>{item.productName}</p>
+                    <p class="text-right font-semibold leading-snug tabular-nums text-slate-900">
+                      <span class="sr-only">จำนวนที่สั่ง</span> {item.quantity} {item.unit ?? 'ชิ้น'}
+                    </p>
+                  </div>
+                  <p class="mt-1 text-slate-700">
+                    {#if replacement}
+                      <span class="font-semibold text-red-800">เปลี่ยนเป็น {replacement}</span>
+                      <span class="block text-xs text-slate-600">เดิม {originalVariant}</span>
+                    {:else}
+                      {originalVariant}
+                    {/if}
+                  </p>
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
         {#if checkingStock || (orderState === 'pending' && evidenceImages.length)}
           <section aria-labelledby="admin-stock-photos" class="mb-4">
             <h2 id="admin-stock-photos" class="mb-2 text-sm font-semibold text-slate-900">{checkingStock ? 'รูปจากหน้าร้าน' : 'รูปแนบ'}</h2>

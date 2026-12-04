@@ -2,8 +2,12 @@ import { Router, type Request, type Response } from 'express'
 import { readFileSync } from 'node:fs'
 import { createCanvas, loadImage } from '@napi-rs/canvas'
 import { ShippingLabelError, type ShippingLabelDraft } from '../domain/shipping-label.js'
+import { accountIdPattern, orderIdPattern } from '../domain/order-reference.js'
 import type { LineMessaging } from '../infrastructure/line-messaging.js'
 import type { ManageShippingLabelsUseCase } from '../usecases/manage-shipping-labels.usecase.js'
+import { activeLabelJob, labelJobSummary, type ShippingLabelQueue } from '../infrastructure/shipping-label/shipping-label-queue.js'
+
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 function isText(value: unknown, length: number): value is string {
   return typeof value === 'string' && value.length <= length
@@ -25,7 +29,62 @@ function draftFrom(value: unknown): ShippingLabelDraft {
   }
 }
 
-export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, line?: LineMessaging) {
+export function createShippingLabelJobRoutes(queue: ShippingLabelQueue, accountName: (id: string) => string | undefined) {
+  const router = Router()
+  router.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store')
+    next()
+  })
+  router.get('/', (_req, res) => { res.json(queue.list()) })
+  router.route('/:accountId/:orderId')
+    .all((req, _res, next) => {
+      if (!accountIdPattern.test(req.params.accountId) || !orderIdPattern.test(req.params.orderId)) {
+        throw new ShippingLabelError('เลขออเดอร์หรือบัญชีไม่ถูกต้อง', 400)
+      }
+      next()
+    })
+    .get((req, res) => {
+      const job = queue.get(req.params.accountId, req.params.orderId)
+      if (!job) throw new ShippingLabelError('ไม่พบงานใบปะหน้า', 404)
+      res.json({ ...labelJobSummary(job), draft: job.command.kind === 'generate' ? job.command.draft : undefined })
+    })
+    .post((req, res) => {
+      const { accountId, orderId } = req.params
+      const name = accountName(accountId)
+      if (!name) throw new ShippingLabelError('บัญชีนี้ยังไม่รองรับใบปะหน้า', 404)
+      const { requestId, kind, intent } = req.body ?? {}
+      if (typeof requestId !== 'string' || !uuid.test(requestId)) throw new ShippingLabelError('รหัสคำขอไม่ถูกต้อง', 400)
+      const previous = queue.get(accountId, orderId)
+      if (previous && (activeLabelJob(previous) || previous.id === requestId)) {
+        res.status(202).json(labelJobSummary(previous))
+        return
+      }
+      if (kind === 'retry-line') {
+        if (!previous?.imageVersion || previous.state !== 'failed' || req.body.imageVersion !== previous.imageVersion) {
+          throw new ShippingLabelError('งานส่ง LINE ฉบับนี้เปลี่ยนแล้ว กรุณาโหลดคิวล่าสุด', 409)
+        }
+        res.status(202).json(queue.enqueue({ id: requestId, accountId, accountName: name, orderId,
+          command: { kind, imageVersion: previous.imageVersion } }))
+        return
+      }
+      if (kind !== 'generate' || (intent !== 'arrange' && intent !== 'read-label')) {
+        throw new ShippingLabelError('กรุณาระบุขั้นตอนสำหรับใบปะหน้า', 400)
+      }
+      res.status(202).json(queue.enqueue({ id: requestId, accountId, accountName: name, orderId,
+        command: { kind, intent, draft: draftFrom(req.body) } }))
+    })
+  router.use(shippingLabelRouteError)
+  return router
+}
+
+function shippingLabelRouteError(error: unknown, _req: Request, res: Response, next: (error?: unknown) => void) {
+  if (res.headersSent) return next(error)
+  if (error instanceof ShippingLabelError) return res.status(error.status).json({ error: error.message })
+  console.error('Shipping label request failed:', error instanceof Error ? error.name : 'Unknown error')
+  return res.status(502).json({ error: 'ทำใบปะหน้าไม่สำเร็จ กรุณาตรวจสถานะที่แพลตฟอร์มต้นทางก่อนลองอีกครั้ง' })
+}
+
+export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, line?: LineMessaging, queue?: ShippingLabelQueue) {
   const router = Router()
   const order = Router({ mergeParams: true })
   const ids = (request: Request) => [String(request.params.accountId), String(request.params.orderId)] as const
@@ -36,9 +95,10 @@ export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, l
   })
   router.get('/', (_req, res) => { res.json(labels.list()) })
   router.get('/line-deliveries', (_req, res) => { res.json(labels.lineDeliveries()) })
+  router.get('/activity', (_req, res) => { res.json(labels.labelActivity()) })
   router.use('/:accountId/:orderId', (req, _res, next) => {
     const [accountId, orderId] = ids(req)
-    if (!/^[a-z0-9_-]{1,100}$/i.test(accountId) || !/^[a-z0-9]{1,40}$/i.test(orderId)) {
+    if (!accountIdPattern.test(accountId) || !orderIdPattern.test(orderId)) {
       throw new ShippingLabelError('เลขออเดอร์หรือบัญชีไม่ถูกต้อง', 400)
     }
     next()
@@ -49,6 +109,8 @@ export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, l
   order.post('/generate', async (req, res) => {
     const intent = req.body?.intent
     if (intent !== 'arrange' && intent !== 'read-label') throw new ShippingLabelError('กรุณาระบุขั้นตอนสำหรับใบปะหน้า', 400)
+    const job = queue?.get(...ids(req))
+    if (job && activeLabelJob(job)) throw new ShippingLabelError('ออเดอร์นี้อยู่ในคิวทำใบปะหน้าแล้ว')
     res.json(await labels.generate(...ids(req), draftFrom(req.body), intent))
   })
   order.put('/names/:index', (req, res) => {
@@ -72,7 +134,7 @@ export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, l
       || !line?.verifyImage(accountId, orderId, version, kind, expires, signature)) {
       throw new ShippingLabelError('ลิงก์รูปไม่ถูกต้องหรือหมดอายุ', 403)
     }
-    const file = readFileSync(labels.imagePath(accountId, orderId, version))
+    const file = readFileSync(labels.lineImagePath(accountId, orderId, version))
     if (kind === 'original') {
       res.type('image/png').send(file)
       return
@@ -84,11 +146,6 @@ export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, l
     res.type('image/jpeg').send(preview.toBuffer('image/jpeg', 85))
   })
 
-  router.use((error: unknown, _req: Request, res: Response, next: (error?: unknown) => void) => {
-    if (res.headersSent) return next(error)
-    if (error instanceof ShippingLabelError) return res.status(error.status).json({ error: error.message })
-    console.error('Shipping label request failed:', error instanceof Error ? error.name : 'Unknown error')
-    return res.status(502).json({ error: 'ทำใบปะหน้าไม่สำเร็จ กรุณาตรวจสถานะใน Shopee ก่อนลองอีกครั้ง' })
-  })
+  router.use(shippingLabelRouteError)
   return router
 }

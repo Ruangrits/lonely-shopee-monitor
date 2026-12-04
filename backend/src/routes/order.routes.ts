@@ -1,14 +1,20 @@
 import { Router, type Request, type Response } from 'express'
 import type { FetchOrdersUseCase } from '../usecases/fetch-orders.usecase.js'
 import type { ProductUnitStore } from '../infrastructure/product-unit.store.js'
+import type { OrderStateStore } from '../infrastructure/order-state.store.js'
+import type { ManagePollingUseCase } from '../usecases/manage-polling.usecase.js'
 
-export function createOrderRoutes(fetchOrdersList: FetchOrdersUseCase[], productUnits: ProductUnitStore) {
+export function createOrderRoutes(
+  fetchOrdersList: FetchOrdersUseCase[],
+  productUnits: ProductUnitStore,
+  polling: Pick<ManagePollingUseCase, 'refresh' | 'getAccounts'>,
+  orderStates: Pick<OrderStateStore, 'getAll'>,
+) {
   const router = Router()
 
-  async function respondWithOrders(_req: Request, res: Response) {
-    try {
-      const results = await Promise.all(fetchOrdersList.map((f) => f.execute()))
-      const accounts = results.map(account => ({
+  function orders() {
+    return fetchOrdersList.map(account => account.getLatest()).filter(result => result.accountId)
+      .map(({ legacyOwnershipComplete: _complete, ...account }) => ({
         ...account,
         toShipOrders: account.toShipOrders.map(order => ({
           ...order,
@@ -18,7 +24,18 @@ export function createOrderRoutes(fetchOrdersList: FetchOrdersUseCase[], product
           })),
         })),
       }))
-      res.json({ accounts })
+  }
+
+  function replySnapshot(res: Response, status = 200) {
+    res.set('Cache-Control', 'private, no-store').status(status).json({
+      accounts: orders(), accountSync: polling.getAccounts(), states: orderStates.getAll(),
+    })
+  }
+
+  async function respondWithOrders(_req: Request, res: Response) {
+    try {
+      await polling.refresh()
+      res.set('Cache-Control', 'private, no-store').json({ accounts: orders() })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'
       res.status(500).json({ error: message })
@@ -27,6 +44,11 @@ export function createOrderRoutes(fetchOrdersList: FetchOrdersUseCase[], product
 
   router.get('/summary', respondWithOrders)
   router.post('/refresh', respondWithOrders)
+  router.get('/snapshot', (_req, res) => replySnapshot(res))
+  router.post('/sync', (_req, res) => {
+    void polling.refresh()
+    replySnapshot(res, 202)
+  })
 
   router.put('/product-units/:accountId', (req, res) => {
     const { accountId } = req.params

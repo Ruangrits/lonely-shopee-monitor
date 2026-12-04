@@ -1,10 +1,11 @@
 import type { Locator, Page, Response } from 'playwright'
 import type { OrderShipping } from '../../domain/entities.js'
-import { ShippingLabelError, type PickupOption, type PickupSelection } from '../../domain/shipping-label.js'
+import { ShippingLabelError, type PickupOption, type PickupSelection, type ShippingLabelGateway } from '../../domain/shipping-label.js'
 import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
 
 const sellerCentre = 'https://seller.shopee.co.th'
 const printLabel = 'พิมพ์ใบปะหน้าพัสดุ'
+const carrierNames = new Map([['spx', 'SPX Express'], ['flash', 'Flash Express'], ['express', 'Express Delivery']])
 const confirm = 'ยืนยัน'
 const datePattern = /^\d{2}[-/]\d{2}[-/]\d{4}(?:\s+\S+)?$/u
 const timePattern = /^\d{2}:\d{2}\s*[-–]\s*\d{2}:\d{2}$/u
@@ -86,10 +87,36 @@ async function selectOption(page: Page, form: Locator, value: string, pattern: R
   })
 }
 
-export class ShopeeShippingLabelGateway {
+export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
   constructor(private auth: ShopeeAuthGateway) {}
 
-  async pickupOptions(orderId: string): Promise<PickupOption[]> {
+  presentation(shipping: OrderShipping) {
+    const express = shipping.carrier === 'express'
+    return {
+      carrierName: carrierNames.get(shipping.carrier) ?? shipping.carrier,
+      requiresPickupSlot: express,
+      packingTextPrefix: express ? ['นัดรับ', 'ไรเดอร์มารับ'] : [],
+      arrangeActionLabel: express ? 'ยืนยันนัดรับและทำใบปะหน้า' : 'ยืนยัน Drop Off และทำใบปะหน้า',
+    }
+  }
+
+  blockReason(shipping: OrderShipping) {
+    if (shipping.multiplePackages) return 'ออเดอร์นี้มีหลายพัสดุ กรุณาจัดการใบปะหน้าใน Seller Centre'
+    if (!shipping.arranged && shipping.carrier !== 'express' && shipping.pickupOnly) {
+      return 'Shopee มีเฉพาะ Pickup สำหรับออเดอร์นี้ กรุณาจัดการใน Seller Centre'
+    }
+  }
+
+  async pickupOptions(orderId: string, shipping: OrderShipping) {
+    if (shipping.carrier !== 'express' || shipping.arranged) return { arranged: shipping.arranged, options: [] }
+    return { arranged: false, options: await this.readPickupOptions(orderId) }
+  }
+
+  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void) {
+    return shipping.arranged ? this.download(orderId) : this.arrange(orderId, shipping, pickup, beforeConfirm)
+  }
+
+  private async readPickupOptions(orderId: string): Promise<PickupOption[]> {
     return this.withPage(async page => {
       await this.findOrder(page, orderId)
       const { action } = await orderAction(page, orderId, 'นัดรับสินค้า')
@@ -113,11 +140,11 @@ export class ShopeeShippingLabelGateway {
     })
   }
 
-  async download(orderId: string, _shipping: OrderShipping) {
+  private async download(orderId: string) {
     return this.withPage(page => this.printExistingOrder(page, orderId))
   }
 
-  async arrange(
+  private async arrange(
     orderId: string,
     shipping: OrderShipping,
     selection: PickupSelection | undefined,

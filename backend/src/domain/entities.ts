@@ -1,3 +1,5 @@
+import { orderIdPattern } from './order-reference.js'
+
 export interface OrderItem {
   productId?: string
   productName: string
@@ -13,14 +15,12 @@ export interface Order {
   buyerName: string
   orderTime: string
   items: OrderItem[]
-  status: string
+  status: 'ยังไม่ดำเนินการ' | 'ดำเนินการแล้ว'
   shipping?: OrderShipping
 }
 
-export type ShippingCarrier = 'spx' | 'flash' | 'express'
-
 export interface OrderShipping {
-  carrier: ShippingCarrier
+  carrier: string
   arranged: boolean
   packageNumber?: string
   multiplePackages: boolean
@@ -39,6 +39,7 @@ export interface ScrapeResult {
   platform: Platform
   summary: OrderSummary
   toShipOrders: Order[]
+  legacyOwnershipComplete?: boolean
 }
 
 export enum Platform {
@@ -47,11 +48,16 @@ export enum Platform {
   TikTok = 'tiktok',
 }
 
-export interface Account {
-  id: string
-  platform: Platform
-  name: string
-  credentials: { username: string; password: string }
+export const platformNames: Record<Platform, string> = {
+  [Platform.Shopee]: 'Shopee',
+  [Platform.Lazada]: 'Lazada',
+  [Platform.TikTok]: 'TikTok',
+}
+
+export function isOrderFeedFor(result: ScrapeResult, accountId: string, platform: Platform): boolean {
+  return result.accountId === accountId && result.platform === platform &&
+    result.toShipOrders.every(order => typeof order.orderId === 'string' && orderIdPattern.test(order.orderId) &&
+      (order.status === 'ยังไม่ดำเนินการ' || order.status === 'ดำเนินการแล้ว'))
 }
 
 export function summaryChanged(a: ScrapeResult, b: ScrapeResult): boolean {
@@ -64,10 +70,10 @@ export function summaryChanged(a: ScrapeResult, b: ScrapeResult): boolean {
     || a.toShipOrders.length !== b.toShipOrders.length
 }
 
-export const EMPTY_RESULT: ScrapeResult = {
+export const emptyResult = (platform: Platform): ScrapeResult => ({
   accountId: '',
   accountName: '',
-  platform: Platform.Shopee,
+  platform,
   summary: { toShip: 0, toShipUnprocessed: 0, toShipProcessed: 0 },
   toShipOrders: [],
-}
+})

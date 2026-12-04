@@ -1,10 +1,10 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
-  import { quantityTotals, replacementFor, type Order, type VariantChange } from '$lib/modules/dashboard/data'
-  import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
-  import type { LocalOrderState, NoStockReason } from '../data'
-  import { orderProcessingService } from '../order-processing.service'
+  import { quantityTotals, type Order, type VariantChange } from '$lib/orders/order'
+  import OrderItems from '$lib/orders/components/OrderItems.svelte'
+  import type { LocalOrderState, NoStockReason } from '$lib/orders/order-state'
+  import { orderProcessingService } from '$lib/orders/order-processing.service'
 
   let { order, variantChanges = [], onClose, onProcessed }: {
     order: Order
@@ -85,7 +85,7 @@
     errorMsg = ''
     try {
       if (pendingFiles.length && !uploadedUrls) {
-        const uploaded = await orderProcessingService.uploadImages(order.orderId, pendingFiles)
+        const uploaded = await orderProcessingService.uploadImages(order, pendingFiles)
         uploadedUrls = uploaded.imageUrls
       }
 
@@ -95,7 +95,7 @@
         imageUrls: uploadedUrls ?? [],
       }
 
-      saved = await orderProcessingService.saveProcessing(order.orderId, payload)
+      saved = await orderProcessingService.saveProcessing(order, payload)
       pendingFiles = []
       uploadedUrls = undefined
       onProcessed(saved)
@@ -160,9 +160,7 @@
     <div class="min-h-0 overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-500" role="region" aria-label="รายการสินค้า" tabindex="0" bind:this={scrollRegion}>
       <div class="px-4 sm:px-6">
         <div class="divide-y divide-slate-200">
-          {#each order.items as item, index}
-            <OrderItemRow {item} replacement={replacementFor(order.items, index, variantChanges)} emphasizeQuantity />
-          {/each}
+          <OrderItems items={order.items} {variantChanges} emphasizeQuantity />
         </div>
       </div>
       {#if step !== 'choose'}

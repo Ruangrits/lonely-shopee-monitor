@@ -1,5 +1,4 @@
 import { chromium, type BrowserContext, type Page } from 'playwright'
-import type { AuthGateway, AuthResult } from '../../domain/ports.js'
 import path from 'path'
 import fs from 'fs'
 
@@ -7,7 +6,13 @@ const SELLER_CENTRE_URL = 'https://seller.shopee.co.th'
 const LOGIN_URL = `${SELLER_CENTRE_URL}/account/signin`
 const ORDER_URL = `${SELLER_CENTRE_URL}/portal/sale`
 
-export class ShopeeAuthGateway implements AuthGateway {
+interface AuthResult {
+  success: boolean
+  needsVerification: boolean
+  error?: string
+}
+
+export class ShopeeAuthGateway {
   private context: BrowserContext | null = null
   private page: Page | null = null
   private loggedIn = false

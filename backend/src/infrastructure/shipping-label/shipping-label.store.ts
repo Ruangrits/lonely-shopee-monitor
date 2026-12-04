@@ -1,13 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { ShippingLabelError } from '../../domain/shipping-label.js'
+import { lineImageLifetimeSeconds, ShippingLabelError } from '../../domain/shipping-label.js'
 import type { ShippingLabelRecord } from '../../domain/shipping-label.js'
+import { accountIdPattern as accountDirectory, encodedOrderDirectoryName, orderDirectoryName, orderIdFromDirectory } from '../../domain/order-reference.js'
 
 const labelDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Bangkok', dateStyle: 'short' })
 const dateDirectory = /^\d{4}-\d{2}-\d{2}$/
-const accountDirectory = /^[a-z0-9_-]{1,100}$/i
-const orderDirectory = /^[a-z0-9]{1,40}$/i
+const imageVersion = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+// Include time between writing the PNG and signing its LINE URL.
+const imageArchiveRetentionMs = (lineImageLifetimeSeconds + 3600) * 1000
+const imageArchiveFolder = 'line-images'
 
 export class ShippingLabelStore {
   private directories = new Map<string, Map<string, string>>()
@@ -98,11 +101,15 @@ export class ShippingLabelStore {
         const sourceDay = path.basename(path.dirname(path.dirname(directory)))
         const stats = fs.statSync(metadata)
         const dest = dateDirectory.test(sourceDay)
-          ? path.join(this.root, sourceDay, accountId, orderId)
+          ? this.directoryForDate(sourceDay, accountId, orderId)
           : this.datedDirectory(accountId, orderId, record.firstCreatedAt, stats.birthtimeMs > 0 ? stats.birthtime : stats.mtime)
         for (const extension of ['pdf', 'png']) {
           const from = path.join(directory, `${orderId}.${extension}`)
           if (fs.existsSync(from)) this.write(path.join(dest, path.basename(from)), fs.readFileSync(from))
+        }
+        const archive = path.join(directory, imageArchiveFolder)
+        for (const file of this.archivedImages(archive)) {
+          this.write(path.join(dest, imageArchiveFolder, file), fs.readFileSync(path.join(archive, file)))
         }
         // Publish the record after the artifacts can be opened.
         this.write(path.join(dest, 'label.json'), JSON.stringify(record))
@@ -118,6 +125,10 @@ export class ShippingLabelStore {
     return fs.existsSync(this.artifactPath(accountId, orderId, 'pdf'))
   }
 
+  hasImage(accountId: string, orderId: string) {
+    return fs.existsSync(this.artifactPath(accountId, orderId, 'png'))
+  }
+
   readPdf(accountId: string, orderId: string) {
     return fs.readFileSync(this.artifactPath(accountId, orderId, 'pdf'))
   }
@@ -128,6 +139,41 @@ export class ShippingLabelStore {
 
   saveImage(accountId: string, orderId: string, image: Buffer) {
     this.write(this.artifactPath(accountId, orderId, 'png'), image)
+  }
+
+  archiveImage(accountId: string, orderId: string, version: string) {
+    if (!imageVersion.test(version)) return
+    const source = this.artifactPath(accountId, orderId, 'png')
+    const archive = path.join(path.dirname(source), imageArchiveFolder)
+    const cutoff = Date.now() - imageArchiveRetentionMs
+    for (const name of this.archivedImages(archive)) {
+      const file = path.join(archive, name)
+      const saved = fs.statSync(file, { throwIfNoEntry: false })
+      if (saved && saved.mtimeMs <= cutoff) fs.rmSync(file, { force: true })
+    }
+    const stats = fs.statSync(source, { throwIfNoEntry: false })
+    const destination = path.join(archive, `${version}.png`)
+    if (stats?.isFile() && stats.mtimeMs > cutoff && !fs.existsSync(destination)) {
+      this.write(destination, fs.readFileSync(source))
+    }
+  }
+
+  archivedImagePath(accountId: string, orderId: string, version: string) {
+    if (!imageVersion.test(version)) return
+    const latest = this.artifactPath(accountId, orderId, 'png')
+    const file = path.join(path.dirname(latest), imageArchiveFolder, `${version}.png`)
+    if (fs.existsSync(file)) return file
+  }
+
+  private archivedImages(folder: string) {
+    try {
+      return fs.readdirSync(folder, { withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.endsWith('.png') && imageVersion.test(path.basename(entry.name, '.png')))
+        .map(entry => entry.name)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return []
+    }
   }
 
   artifactPath(accountId: string, orderId: string, extension: 'png' | 'pdf') {
@@ -172,14 +218,23 @@ export class ShippingLabelStore {
 
   private datedDirectory(accountId: string, orderId: string, timestamp?: string, fallback = new Date()) {
     const date = timestamp ? new Date(timestamp) : fallback
-    return path.join(this.root, labelDate.format(Number.isNaN(date.getTime()) ? fallback : date), accountId, orderId)
+    return this.directoryForDate(labelDate.format(Number.isNaN(date.getTime()) ? fallback : date), accountId, orderId)
+  }
+
+  private directoryForDate(day: string, accountId: string, orderId: string) {
+    const folder = path.join(this.root, day, accountId)
+    const name = orderDirectoryName(orderId)
+    const collidesWithLegacyName = name === orderId && /[A-Z]/.test(name) && this.subdirectories(folder)
+      .some(sibling => sibling !== name && sibling.toLowerCase() === name.toLowerCase())
+    return path.join(folder, collidesWithLegacyName ? encodedOrderDirectoryName(orderId) : name)
   }
 
   private indexAccount(accountId: string, folder: string) {
     if (!accountDirectory.test(accountId)) return
-    for (const orderId of this.subdirectories(folder)) {
-      if (!orderDirectory.test(orderId) || this.directories.get(accountId)?.has(orderId)) continue
-      const directory = path.join(folder, orderId)
+    for (const name of this.subdirectories(folder)) {
+      const orderId = orderIdFromDirectory(name)
+      if (!orderId || this.directories.get(accountId)?.has(orderId)) continue
+      const directory = path.join(folder, name)
       if (fs.existsSync(path.join(directory, 'label.json'))) this.rememberDirectory(accountId, orderId, directory)
     }
   }

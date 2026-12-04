@@ -1,8 +1,5 @@
-import type { Order, ShippingCarrier } from '$lib/modules/dashboard/data'
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || (typeof window !== 'undefined'
-  ? `${window.location.protocol}//${window.location.hostname}:3001`
-  : 'http://localhost:3001')
+import { API_BASE } from '$lib/core/api-base'
+import type { Order } from '$lib/orders/order'
 
 export interface PackingLine {
   name: string
@@ -23,6 +20,7 @@ export interface LabelDraft {
 
 export interface LabelRecord extends LabelDraft {
   confirmationPending?: boolean
+  firstCreatedAt?: string
   imageVersion?: string
   widthMm?: number
   heightMm?: number
@@ -30,13 +28,57 @@ export interface LabelRecord extends LabelDraft {
   lineDelivered?: true
 }
 
+export interface LabelJob {
+  id: string
+  accountId: string
+  accountName: string
+  orderId: string
+  kind: 'generate' | 'retry-line'
+  state: 'queued' | 'running' | 'completed' | 'failed'
+  imageVersion?: string
+  hasPdf?: boolean
+  lineAccepted?: boolean
+  lineRetryUntil?: number
+  error?: string
+}
+
+export function labelJobStatus(job: LabelJob) {
+  switch (job.state) {
+    case 'queued': return 'รอทำใบปะหน้า'
+    case 'running': return job.kind === 'retry-line' ? 'กำลังส่ง LINE' : 'กำลังทำใบปะหน้า'
+    case 'failed': return job.imageVersion ? 'มีรูปแล้ว · ส่ง LINE ไม่สำเร็จ' : 'ทำใบปะหน้าไม่สำเร็จ'
+    case 'completed': return job.lineAccepted ? 'LINE รับรูปแล้ว' : 'ใบปะหน้าพร้อมพิมพ์'
+  }
+}
+
 export interface LabelDocument {
-  carrier: ShippingCarrier
+  carrier: string
   arranged: boolean
   blockReason?: string
   rememberedNames: Record<string, string>
   record?: LabelRecord
   hasPdf: boolean
+  presentation?: {
+    carrierName: string
+    requiresPickupSlot: boolean
+    packingTextPrefix: string[]
+    arrangeActionLabel: string
+  }
+}
+
+// Retain the original Shopee contract while the two deployments are upgraded.
+export function labelPresentation(document: LabelDocument, platform?: Order['platform']) {
+  if (document.presentation) return document.presentation
+  const shopee = !platform || platform === 'shopee'
+  const express = shopee && document.carrier === 'express'
+  const carrierNames = new Map([['spx', 'SPX Express'], ['flash', 'Flash Express'], ['express', 'Express Delivery']])
+  return {
+    carrierName: (shopee ? carrierNames.get(document.carrier) : undefined) ?? document.carrier,
+    requiresPickupSlot: express,
+    packingTextPrefix: express ? ['นัดรับ', 'ไรเดอร์มารับ'] : [],
+    arrangeActionLabel: express ? 'ยืนยันนัดรับและทำใบปะหน้า'
+      : shopee ? 'ยืนยัน Drop Off และทำใบปะหน้า' : 'ยืนยันจัดส่งและทำใบปะหน้า',
+  }
 }
 
 export interface PickupOption {
@@ -45,8 +87,10 @@ export interface PickupOption {
 }
 
 const root = `${API_BASE}/api/shipping-labels`
+const jobUrl = (order: Pick<Order, 'accountId' | 'orderId'>) =>
+  `${root}/jobs/${encodeURIComponent(order.accountId ?? '')}/${encodeURIComponent(order.orderId)}`
 
-function orderUrl(order: Order) {
+function orderUrl(order: Pick<Order, 'accountId' | 'orderId'>) {
   return `${root}/${encodeURIComponent(order.accountId ?? '')}/${encodeURIComponent(order.orderId)}`
 }
 
@@ -62,11 +106,16 @@ async function json<T>(url: string, method = 'GET', payload?: object): Promise<T
 
 export const shippingLabelService = {
   list: () => json<Order[]>(root),
-  lineDeliveries: () => json<{ accountId: string; orderId: string }[]>(`${root}/line-deliveries`),
+  activity: () => json<{ accountId: string; orderId: string; lineDelivered: boolean }[]>(`${root}/activity`),
   get: (order: Order) => json<LabelDocument>(orderUrl(order)),
   pickupOptions: (order: Order) => json<{ arranged: boolean; options: PickupOption[] }>(`${orderUrl(order)}/pickup-options`),
-  generate: (order: Order, draft: LabelDraft, intent: 'arrange' | 'read-label') =>
-    json<LabelRecord>(`${orderUrl(order)}/generate`, 'POST', { ...draft, intent }),
+  jobs: () => json<LabelJob[]>(`${root}/jobs`),
+  job: (order: Pick<Order, 'accountId' | 'orderId'>) => json<LabelJob & { draft?: LabelDraft }>(jobUrl(order)),
+  enqueue: (order: Order, draft: LabelDraft, intent: 'arrange' | 'read-label', requestId: string) =>
+    json<LabelJob>(jobUrl(order), 'POST', { ...draft, intent, requestId, kind: 'generate' }),
+  retryLine: (job: LabelJob) => json<LabelJob>(jobUrl(job), 'POST', {
+    requestId: crypto.randomUUID(), kind: 'retry-line', imageVersion: job.imageVersion,
+  }),
   remember: (order: Order, index: number, name: string) => json(`${orderUrl(order)}/names/${index}`, 'PUT', { name }),
-  imageUrl: (order: Order, version: string) => `${orderUrl(order)}/image?v=${encodeURIComponent(version)}`,
+  imageUrl: (order: Pick<Order, 'accountId' | 'orderId'>, version: string) => `${orderUrl(order)}/image?v=${encodeURIComponent(version)}`,
 }

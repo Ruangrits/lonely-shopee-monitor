@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Platform } from '../data'
+	import type { Platform } from '../order'
 
 	let {
 		platform = 'shopee' as Platform,

@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
-  import { quantityTotals, replacementFor, type Order, type VariantChange } from '../data'
+  import { quantityTotals, type Order, type VariantChange } from '../order'
   import PlatformLogo from './PlatformLogo.svelte'
-  import OrderItemRow from './OrderItemRow.svelte'
+  import OrderItems from './OrderItems.svelte'
 
-  let { order, variantChanges = [], note, statusDetails, onOpenOrder, orderActionLabel, onOpenImage, lineDelivered = false, adminHeader = false }: {
+  let { order, variantChanges = [], note, statusDetails, onOpenOrder, orderActionLabel, onOpenImage, lineDelivered = false, labelGenerated = false, labelInProgress = false, adminHeader = false }: {
     order: Order
     variantChanges?: VariantChange[]
     note?: string
@@ -13,18 +13,24 @@
     orderActionLabel?: string
     onOpenImage?: (src: string, alt: string) => void
     lineDelivered?: boolean
+    labelGenerated?: boolean
+    labelInProgress?: boolean
     adminHeader?: boolean
   } = $props()
 
   const totals = $derived(quantityTotals(order.items).map(({ quantity, unit }) => `${quantity} ${unit}`).join(' · '))
+  const processed = $derived(order.status === 'ดำเนินการแล้ว' || order.status === 'มีของ')
   const statusStyle = $derived(
-    order.status === 'ยังไม่ดำเนินการ'
+    labelInProgress ? 'bg-orange-100 text-orange-900 ring-1 ring-inset ring-orange-200'
+    : order.status === 'ยังไม่ดำเนินการ'
       ? 'bg-primary-50 text-primary-500'
       : ['ไม่มีของ', 'ไม่มีสินค้า'].includes(order.status)
         ? 'bg-red-50 text-red-800'
-        : ['ดำเนินการแล้ว', 'มีของ', 'เสร็จสิ้น'].includes(order.status)
-          ? 'bg-emerald-50 text-emerald-800'
-          : 'bg-amber-50 text-amber-900'
+        : adminHeader && processed && !labelGenerated
+          ? 'bg-slate-100 text-slate-700'
+          : processed || order.status === 'เสร็จสิ้น'
+            ? 'bg-emerald-50 text-emerald-800'
+            : 'bg-amber-50 text-amber-900'
   )
 </script>
 
@@ -68,13 +74,14 @@
           <span class="sr-only">วันที่สั่งซื้อ</span>
           <span>{order.orderTime || '—'}</span>
         </span>
-        <span class="ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs leading-tight font-semibold {adminHeader ? 'shrink-0 whitespace-nowrap' : ''} {statusStyle}">
+        <span class="ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs leading-tight font-semibold {adminHeader ? 'shrink-0 whitespace-nowrap' : ''} {statusStyle}"
+          class:pending-shake={labelInProgress}>
           <span
             class="size-1.5 shrink-0 rounded-full bg-current"
-            class:pending-shake={order.status === 'ยังไม่ดำเนินการ'}
+            class:pending-shake={!labelInProgress && order.status === 'ยังไม่ดำเนินการ'}
             aria-hidden="true"
           ></span>
-          {order.status === 'มีของ' ? 'ดำเนินการแล้ว' : order.status}
+          {labelInProgress ? 'กำลังทำใบปะหน้า' : order.status === 'มีของ' ? 'ดำเนินการแล้ว' : order.status}
         </span>
       </div>
     </div>
@@ -86,9 +93,7 @@
   </div>
 
   <div class="order-card-items order-card-section divide-y divide-slate-200 px-3.5 sm:px-5">
-    {#each order.items as item, index}
-      <OrderItemRow {item} replacement={replacementFor(order.items, index, variantChanges)} {onOpenImage} />
-    {/each}
+    <OrderItems items={order.items} {variantChanges} {onOpenImage} />
   </div>
 
   {#if note || order.items.length > 1}

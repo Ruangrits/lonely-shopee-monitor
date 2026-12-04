@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
-import { ShopeeAuthGateway } from '../dist/infrastructure/shopee/shopee-auth.gateway.js'
-import { ShopeeApiGateway } from '../dist/infrastructure/shopee/shopee-api.gateway.js'
-import { ShopeeShippingLabelGateway } from '../dist/infrastructure/shopee/shopee-shipping-label.gateway.js'
-import { CheckAuthUseCase } from '../dist/usecases/check-auth.usecase.js'
+import { ShopeeAuthGateway } from '../dist/platforms/shopee/shopee-auth.gateway.js'
+import { ShopeeApiGateway } from '../dist/platforms/shopee/shopee-api.gateway.js'
+import { ShopeeShippingLabelGateway } from '../dist/platforms/shopee/shopee-shipping-label.gateway.js'
+import { CheckShopeeAuth } from '../dist/platforms/shopee/check-shopee-auth.js'
 
 const orderId = '261100TEST01'
 const today = '23-11-2026 จันทร์'
@@ -94,9 +94,10 @@ test('Shopee searches tomorrow orders after selecting all shipping urgency', asy
   }))
   const anchor = await context.newPage()
   const gateway = new ShopeeShippingLabelGateway(session(anchor))
-  assert.deepEqual(await gateway.pickupOptions(orderId), [
+  const shipping = { carrier: 'express', arranged: false, multiplePackages: false, pickupOnly: true }
+  assert.deepEqual(await gateway.pickupOptions(orderId, shipping), { arranged: false, options: [
     { date: today, times: [firstTime] }, { date: tomorrow, times: [laterTime] },
-  ])
+  ] })
 })
 
 test('Drop Off searches all orders, waits for the dialog print button, and reopens existing labels directly', { timeout: 40000 }, async t => {
@@ -165,9 +166,9 @@ test('Drop Off searches all orders, waits for the dialog print button, and reope
   const auth = session(anchor)
   const gateway = new ShopeeShippingLabelGateway(auth)
   const orders = new ShopeeApiGateway(auth, 'fixture-shop')
-  const checkAuth = new CheckAuthUseCase(auth, '', '')
+  const checkAuth = new CheckShopeeAuth(auth, '', '')
   const shipping = { carrier: 'spx', arranged: false, multiplePackages: false, pickupOnly: false }
-  const generating = gateway.arrange(orderId, shipping, undefined, () => assert.equal(confirmed, 0))
+  const generating = gateway.getDocument(orderId, shipping, undefined, () => assert.equal(confirmed, 0))
   await Promise.race([confirmationStarted.promise, generating])
   const syncing = orders.fetchAll()
   try {
@@ -186,8 +187,8 @@ test('Drop Off searches all orders, waits for the dialog print button, and reope
   assert.equal(searches, 1)
   assert.deepEqual(previews, ['first'])
   assert.ok(files.some(file => file.subarray(0, 5).toString() === '%PDF-'))
-  await gateway.arrange(orderId, shipping, undefined, () => assert.fail('Existing label must not confirm again'))
-  await gateway.download(orderId, { ...shipping, arranged: true })
+  await gateway.getDocument(orderId, shipping, undefined, () => assert.fail('Existing label must not confirm again'))
+  await gateway.getDocument(orderId, { ...shipping, arranged: true }, undefined, () => assert.fail('Print-only requests must not confirm'))
   assert.equal(searches, 3)
   assert.equal(confirmed, 1)
   assert.deepEqual(previews, ['first', 'test', 'test'])
@@ -218,19 +219,56 @@ test('Shopee adapter keeps pickup options current and never confirms print-only 
   })
   const anchor = await context.newPage()
   const gateway = new ShopeeShippingLabelGateway(session(anchor))
-  const options = await gateway.pickupOptions(orderId)
-  assert.deepEqual(options, [{ date: today, times: [firstTime] }, { date: tomorrow, times: [laterTime] }])
   const shipping = { carrier: 'express', arranged: false, multiplePackages: false, pickupOnly: true }
-  await assert.rejects(gateway.arrange(orderId, shipping, { date: today, time: laterTime }, () => {
+  const pickup = await gateway.pickupOptions(orderId, shipping)
+  assert.deepEqual(pickup, { arranged: false, options: [
+    { date: today, times: [firstTime] }, { date: tomorrow, times: [laterTime] },
+  ] })
+  await assert.rejects(gateway.getDocument(orderId, shipping, { date: today, time: laterTime }, () => {
     assert.fail('Expired time must not pass the confirmation boundary')
   }), /เลือกใหม่/)
   assert.equal(confirmed, 0)
   assert.equal(confirmed, 0)
   let persisted = false
-  await gateway.arrange(orderId, shipping, { date: tomorrow, time: laterTime }, () => { persisted = true })
+  await gateway.getDocument(orderId, shipping, { date: tomorrow, time: laterTime }, () => { persisted = true })
   assert.equal(persisted, true)
   assert.equal(confirmed, 1)
-  const files = await gateway.download(orderId, { ...shipping, arranged: true })
+  const files = await gateway.getDocument(orderId, { ...shipping, arranged: true }, undefined, () => assert.fail('Print-only requests must not confirm'))
   assert.ok(files.some(file => file.subarray(0, 5).toString() === '%PDF-'))
   assert.equal(confirmed, 1)
+})
+
+test('Shopee reads the next page before treating a larger order queue as complete', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const context = await browser.newContext()
+  const pages = []
+  await context.route('https://seller.shopee.co.th/**', async route => {
+    const request = route.request()
+    const endpoint = new URL(request.url()).pathname
+    if (!endpoint.startsWith('/api/')) return route.fulfill({ body: '<html></html>', contentType: 'text/html' })
+    let data = {}
+    if (endpoint.endsWith('/search_order_list_index')) {
+      const { filter, pagination } = request.postDataJSON()
+      const page = pagination.from_page_number
+      const count = filter.order_to_ship_status === 1 ? (page === 1 ? 40 : 1) : 0
+      pages.push([filter.order_to_ship_status, page])
+      data = {
+        index_list: Array.from({ length: count }, (_, index) => ({ shop_id: 1, region_id: 'TH', order_id: (page - 1) * 40 + index + 1 })),
+        pagination: { total: filter.order_to_ship_status === 1 ? 41 : 0 },
+      }
+    }
+    if (endpoint.endsWith('/get_order_list_card_list')) {
+      data = { card_list: request.postDataJSON().order_param_list.map(({ order_id }) => ({
+        order_card: { card_header: { order_sn: 'SHOPEE' + order_id } },
+      })) }
+    }
+    return route.fulfill({ json: { code: 0, data } })
+  })
+  const anchor = await context.newPage()
+  await anchor.goto('https://seller.shopee.co.th/portal/sale/order')
+  const result = await new ShopeeApiGateway(session(anchor), 'fixture-shop').fetchAll()
+  assert.ok(pages.some(([status, page]) => status === 1 && page === 2))
+  assert.equal(result.toShipOrders.length, 41)
+  assert.equal(result.legacyOwnershipComplete, true)
 })

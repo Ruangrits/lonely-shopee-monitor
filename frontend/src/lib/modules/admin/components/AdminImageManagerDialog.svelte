@@ -1,21 +1,18 @@
 <script lang="ts">
   import { adminService } from '../admin.service'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
-  import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
-  import type { LocalOrderState } from '$lib/modules/order-processing/data'
+  import { orderProcessingService } from '$lib/orders/order-processing.service'
+  import type { OrderReference } from '$lib/orders/order'
+  import type { LocalOrderState } from '$lib/orders/order-state'
   import { untrack } from 'svelte'
 
-  let { orderId, existingImageUrls, markInStock, onSave, onClose }: {
-    orderId: string
+  let { order, existingImageUrls, markInStock, onSave, onClose }: {
+    order: OrderReference
     existingImageUrls: string[]
     markInStock: boolean
     onSave: (state?: LocalOrderState) => void
     onClose: () => void
   } = $props()
-
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || (typeof window !== 'undefined'
-    ? `${window.location.protocol}//${window.location.hostname}:3001`
-    : 'http://localhost:3001')
 
   const initialImageUrls = untrack(() => [...existingImageUrls])
   let keepUrls = $state([...initialImageUrls])
@@ -65,17 +62,17 @@
     errorMsg = ''
     try {
       if (pendingFiles.length && !uploadedUrls) {
-        const uploaded = await adminService.uploadImages(orderId, pendingFiles)
+        const uploaded = await orderProcessingService.uploadImages(order, pendingFiles)
         uploadedUrls = uploaded.imageUrls
       }
       if (markInStock) {
-        const state = await orderProcessingService.saveProcessing(orderId, {
+        const state = await orderProcessingService.saveProcessing(order, {
           state: 'with_stock',
           imageUrls: uploadedUrls ?? [],
         })
         onSave(state)
       } else {
-        await adminService.updateImages(orderId, uploadedUrls ?? [], initialImageUrls.filter(url => !keepUrls.includes(url)))
+        await adminService.updateImages(order, uploadedUrls ?? [], initialImageUrls.filter(url => !keepUrls.includes(url)))
         onSave()
       }
     } catch {
@@ -123,11 +120,11 @@
             <div class="relative">
               <button
                 class="w-full aspect-square rounded-lg overflow-hidden border border-grey-100 block bg-grey-50"
-                onclick={() => { lightboxUrl = `${API_BASE}/api/images/${url}`; lightboxAlt = `รูปภาพ ${i + 1}` }}
+                onclick={() => { lightboxUrl = orderProcessingService.imageUrl(url); lightboxAlt = `รูปภาพ ${i + 1}` }}
                 aria-label="ดูรูปภาพ {i + 1}"
               >
                 <img
-                  src="{API_BASE}/api/images/{url}"
+                  src={orderProcessingService.imageUrl(url)}
                   alt="รูปภาพ {i + 1}"
                   class="w-full h-full object-cover"
                 />

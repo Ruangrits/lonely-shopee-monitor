@@ -1,4 +1,6 @@
-import type { Order, OrderShipping, ShippingCarrier } from './entities.js'
+import type { Order, OrderShipping } from './entities.js'
+
+export const lineImageLifetimeSeconds = 24 * 60 * 60
 
 export interface PickupOption {
   date: string
@@ -34,32 +36,46 @@ export interface ShippingLabelRecord extends ShippingLabelDraft {
   heightMm?: number
   lineDelivery?: 'accepted' | 'failed'
   lineDelivered?: true
+  jobId?: string
+  lineStartedAt?: number
+  lineDestinationKey?: string
 }
 
 export interface ShippingLabelDocument {
-  carrier: ShippingCarrier
+  carrier: OrderShipping['carrier']
   arranged: boolean
   blockReason?: string
   rememberedNames: Record<string, string>
   record?: ShippingLabelRecord
   hasPdf: boolean
+  presentation: ShippingLabelPresentation
+}
+
+export interface ShippingLabelPresentation {
+  carrierName: string
+  requiresPickupSlot: boolean
+  packingTextPrefix: string[]
+  arrangeActionLabel: string
 }
 
 export interface ShippingLabelGateway {
-  pickupOptions(orderId: string): Promise<PickupOption[]>
-  download(orderId: string, shipping: OrderShipping): Promise<Buffer[]>
-  arrange(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void): Promise<Buffer[]>
+  presentation(shipping: OrderShipping): ShippingLabelPresentation
+  blockReason(shipping: OrderShipping): string | undefined
+  pickupOptions(orderId: string, shipping: OrderShipping): Promise<{ arranged: boolean; options: PickupOption[] }>
+  // Call beforeConfirm immediately before any marketplace request that confirms shipment.
+  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void): Promise<Buffer[]>
 }
 
 export interface ShippingLabelLinePort {
   readonly sendingEnabled: boolean
-  sendImage(accountId: string, orderId: string, version: string): Promise<void>
+  readonly destinationKey?: string
+  sendImage(accountId: string, orderId: string, version: string, startedAt?: number): Promise<void>
 }
 
 export interface ShippingLabelRendererPort {
-  preflight(text: string, carrier: ShippingCarrier): void
+  preflight(text: string, carrier: OrderShipping['carrier']): void
   checkDocument(pdf: Buffer, orderId: string): Promise<unknown>
-  render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, renderedAt: string): Promise<{
+  render(pdf: Buffer, orderId: string, carrier: OrderShipping['carrier'], text: string, renderedAt: string): Promise<{
     image: Buffer; widthMm: number; heightMm: number
   }>
 }
@@ -71,9 +87,12 @@ export interface ShippingLabelStorePort {
   getNames(accountId: string): Record<string, string>
   rememberName(accountId: string, productId: string, name: string): void
   hasPdf(accountId: string, orderId: string): boolean
+  hasImage(accountId: string, orderId: string): boolean
   readPdf(accountId: string, orderId: string): Buffer
   savePdf(accountId: string, orderId: string, pdf: Buffer): void
   saveImage(accountId: string, orderId: string, image: Buffer): void
+  archiveImage(accountId: string, orderId: string, version: string): void
+  archivedImagePath(accountId: string, orderId: string, version: string): string | undefined
   artifactPath(accountId: string, orderId: string, extension: 'png' | 'pdf'): string
 }
 

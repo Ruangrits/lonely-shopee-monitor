@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte'
-  import { shopeeOrderService } from '$lib/core/services/shopee-order-service'
-  import { orderProcessingService } from './order-processing.service'
-  import type { Order } from '$lib/modules/dashboard/data'
-  import { noStockReasonLabels, type LocalOrderState } from './data'
-  import OrderCard from '$lib/modules/dashboard/components/OrderCard.svelte'
+  import { formatThaiTime } from '$lib/core/format-time'
+  import { onMount } from 'svelte'
+  import { createOrderFeed, emptyOrdersMessage, type AccountSync } from '$lib/orders/orders.service'
+  import { flattenAccountOrders, orderKey, type Order } from '$lib/orders/order'
+  import { hasUnresolvedShopeeStates, noStockReasonLabels, type LocalOrderState } from '$lib/orders/order-state'
+  import OrderCard from '$lib/orders/components/OrderCard.svelte'
+  import LegacyOrderNotice from '$lib/orders/components/LegacyOrderNotice.svelte'
+  import OrderSyncStatus from '$lib/orders/components/OrderSyncStatus.svelte'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
   import ProcessingTabFilter from './components/ProcessingTabFilter.svelte'
   import ProcessOrderDialog from './components/ProcessOrderDialog.svelte'
@@ -12,120 +14,69 @@
 
   interface ProcessedEntry { order: Order; localState: LocalOrderState }
 
-  let loggedIn = $state(false)
+  let accounts = $state<AccountSync[]>([])
   let loading = $state(true)
   let initError = $state('')
 
-  let shopeeOrders = $state<Order[]>([])
+  let marketplaceOrders = $state<Order[]>([])
   let localStates = $state<LocalOrderState[]>([])
   let activeTab = $state<'pending' | 'with_stock' | 'no_stock'>('pending')
   let selectedPending = $state<Order | null>(null)
   let selectedProcessed = $state<ProcessedEntry | null>(null)
   let selectedImage = $state<{ src: string; alt: string } | null>(null)
-  let syncing = $state(false)
-  let lastSyncedAt = $state('')
+  const syncing = $derived(accounts.some(account => account.status === 'syncing'))
+  const lastSyncedAt = $derived(accounts.flatMap(account => account.lastSuccessAt ? [account.lastSuccessAt] : []).sort().at(-1))
   let syncError = $state('')
-  let syncInterval: ReturnType<typeof setInterval> | null = null
 
-  const stateMap = $derived(new Map(localStates.map(s => [s.orderId, s])))
+  const stateMap = $derived(new Map(localStates.map(state => [orderKey(state), state])))
 
   const pendingOrders = $derived(
-    shopeeOrders.filter(o => {
-      const ls = stateMap.get(o.orderId)
+    marketplaceOrders.filter(o => {
+      const ls = stateMap.get(orderKey(o))
       return o.status === 'ยังไม่ดำเนินการ' && (!ls || ls.state === 'pending')
     })
   )
 
   const withStockOrders = $derived(
-    shopeeOrders.flatMap(o => {
-      const ls = stateMap.get(o.orderId)
+    marketplaceOrders.flatMap(o => {
+      const ls = stateMap.get(orderKey(o))
       return ls?.state === 'with_stock' ? [{ order: { ...o, status: 'มีของ' }, localState: ls }] : []
     })
   )
 
   const noStockOrders = $derived(
-    shopeeOrders.flatMap(o => {
-      const ls = stateMap.get(o.orderId)
+    marketplaceOrders.flatMap(o => {
+      const ls = stateMap.get(orderKey(o))
       return ls?.state === 'no_stock' ? [{ order: { ...o, status: 'ไม่มีสินค้า' }, localState: ls }] : []
     })
   )
 
-  async function init() {
-    loading = true
-    initError = ''
-    const either = await shopeeOrderService.getAuthStatus().promise
-    if (either.isRight) {
-      loggedIn = either.getRight().loggedIn
-      if (!loggedIn) {
-        initError = 'ยังไม่ได้ login Shopee — กรุณาตรวจสอบ SHOPEE_USERNAME/PASSWORD ใน .env แล้ว restart backend'
-      }
-    } else {
-      initError = 'ไม่สามารถเชื่อมต่อ backend ได้ — กรุณาตรวจสอบว่า backend กำลังทำงานอยู่'
-    }
-    loading = false
-  }
-
-  async function sync() {
-    if (syncing) return
-    syncing = true
+  const feed = createOrderFeed(snapshot => {
+    accounts = snapshot.accountSync
+    marketplaceOrders = flattenAccountOrders(snapshot.accounts)
+    localStates = snapshot.states
+    initError = accounts.length ? '' : 'ยังไม่มีบัญชีร้านค้าที่ตั้งค่าไว้'
     syncError = ''
-    try {
-      const [ordersResult, statesResult] = await Promise.all([
-        shopeeOrderService.refreshOrders().promise,
-        orderProcessingService.getOrderStates().promise,
-      ])
-
-      if (ordersResult.isRight) {
-        const data = ordersResult.getRight()
-        shopeeOrders = (data.accounts ?? []).flatMap(acc =>
-          acc.toShipOrders.map(o => ({
-            ...o,
-            accountName: acc.accountName,
-            platform: acc.platform,
-          }))
-        )
-      } else {
-        syncError = 'ดึงออเดอร์จาก Shopee ไม่สำเร็จ'
-      }
-
-      if (statesResult.isRight) {
-        localStates = statesResult.getRight()
-      } else {
-        syncError = 'โหลดสถานะและตัวเลือกที่แก้ไขไม่สำเร็จ กรุณาโหลดใหม่'
-      }
-      if (ordersResult.isRight && statesResult.isRight) lastSyncedAt = new Date().toISOString()
-    } catch {
-      syncError = 'เชื่อมต่อ backend ไม่ได้'
-    } finally {
-      syncing = false
-    }
-  }
+    loading = false
+  }, () => {
+    const message = 'โหลดข้อมูลออเดอร์ไม่ได้ ระบบจะลองใหม่อีกครั้ง'
+    if (accounts.length) syncError = message
+    else initError = message
+    loading = false
+  })
 
   function handleProcessed(state: LocalOrderState) {
-    localStates = [...localStates.filter(s => s.orderId !== state.orderId), state]
+    localStates = [...localStates.filter(s => orderKey(s) !== orderKey(state)), state]
+    void feed.read()
   }
 
   function openImage(src: string, alt: string) {
     selectedImage = { src, alt }
   }
 
-  function formatTime(iso: string): string {
-    if (!iso) return ''
-    try {
-      return new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
-    } catch { return '' }
-  }
-
-  onMount(async () => {
-    await init()
-    if (loggedIn) {
-      sync()
-      syncInterval = setInterval(sync, 5 * 60 * 1000)
-    }
-  })
-
-  onDestroy(() => {
-    if (syncInterval) { clearInterval(syncInterval); syncInterval = null }
+  onMount(() => {
+    feed.start()
+    return feed.stop
   })
 </script>
 
@@ -133,17 +84,17 @@
   <div class="flex items-center justify-center min-h-screen">
     <div class="flex flex-col items-center gap-3">
       <div class="w-8 h-8 border-3 border-primary-300 border-t-transparent rounded-full animate-spin"></div>
-      <div class="text-sm text-grey-300">กำลังเชื่อมต่อ Shopee...</div>
+      <div class="text-sm text-grey-300">กำลังเปิดรายการออเดอร์…</div>
     </div>
   </div>
-{:else if !loggedIn}
+{:else if !accounts.length}
   <div class="flex items-center justify-center min-h-screen">
     <div class="max-w-md p-6 bg-white rounded-xl shadow-lg text-center">
       <div class="flex flex-col gap-4">
         <div class="text-lg font-bold text-grey-400">จัดการคำสั่งซื้อ</div>
         <div class="p-3 bg-danger-50 text-danger-200 rounded-lg text-sm">{initError}</div>
         <div class="text-xs text-grey-200">
-          ตั้งค่า SHOPEE_USERNAME และ SHOPEE_PASSWORD ในไฟล์ backend/.env แล้ว restart backend
+          ตรวจสอบการตั้งค่าและการเข้าสู่ระบบของบัญชีร้านค้า
         </div>
       </div>
     </div>
@@ -158,12 +109,12 @@
         <div class="min-w-0">
           <h1 class="text-[1.125rem] leading-tight font-semibold text-slate-900 sm:text-[1.25rem]">จัดรายการสินค้า</h1>
           {#if lastSyncedAt}
-            <p class="mt-1 text-[0.6875rem] leading-snug tabular-nums text-slate-600 sm:text-[0.75rem]">อัปเดตล่าสุด {formatTime(lastSyncedAt)}</p>
+            <p class="mt-1 text-[0.6875rem] leading-snug tabular-nums text-slate-600 sm:text-[0.75rem]">อัปเดตล่าสุด {formatThaiTime(lastSyncedAt)}</p>
           {/if}
         </div>
         <button
           class="inline-flex min-h-11 w-28 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 text-[0.8125rem] font-medium text-slate-700 transition-colors hover:border-primary-300 hover:bg-primary-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:opacity-65 sm:w-32 sm:text-[0.875rem]"
-          onclick={sync}
+          onclick={feed.sync}
           disabled={syncing}
           aria-busy={syncing}
         >
@@ -171,8 +122,12 @@
           {syncing ? 'กำลังโหลด…' : 'โหลดใหม่'}
         </button>
       </div>
+      <OrderSyncStatus {accounts} />
       {#if syncError}
         <p class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800" role="status">{syncError}</p>
+      {/if}
+      {#if hasUnresolvedShopeeStates(marketplaceOrders, stateMap)}
+        <LegacyOrderNotice />
       {/if}
       <ProcessingTabFilter
         pendingCount={pendingOrders.length}
@@ -190,16 +145,12 @@
     {/snippet}
 
     <div class="flex flex-col gap-4" aria-busy={syncing}>
-      {#if !lastSyncedAt}
-        {#if syncing}
-          {@render emptyMessage('กำลังโหลดออเดอร์…')}
-        {/if}
-      {:else if activeTab === 'pending'}
+      {#if activeTab === 'pending'}
         {#if pendingOrders.length === 0}
-          {@render emptyMessage('ไม่มีออเดอร์รอจัดสินค้า')}
+          {@render emptyMessage(emptyOrdersMessage(accounts, 'ไม่มีออเดอร์รอจัดสินค้า'))}
         {:else}
-          {#each pendingOrders as order (order.orderId)}
-            {@const ls = stateMap.get(order.orderId)}
+          {#each pendingOrders as order (orderKey(order))}
+            {@const ls = stateMap.get(orderKey(order))}
             <OrderCard
               {order}
               variantChanges={ls?.variantChanges}
@@ -213,9 +164,9 @@
 
       {:else if activeTab === 'with_stock'}
         {#if withStockOrders.length === 0}
-          {@render emptyMessage('ยังไม่มีออเดอร์ที่จัดแล้ว')}
+          {@render emptyMessage(emptyOrdersMessage(accounts, 'ยังไม่มีออเดอร์ที่จัดแล้ว'))}
         {:else}
-          {#each withStockOrders as entry (entry.order.orderId)}
+          {#each withStockOrders as entry (orderKey(entry.order))}
             <OrderCard
               order={entry.order}
               variantChanges={entry.localState.variantChanges}
@@ -227,9 +178,9 @@
 
       {:else}
         {#if noStockOrders.length === 0}
-          {@render emptyMessage('ยังไม่มีออเดอร์ที่แจ้งว่าไม่มีสินค้า')}
+          {@render emptyMessage(emptyOrdersMessage(accounts, 'ยังไม่มีออเดอร์ที่แจ้งว่าไม่มีสินค้า'))}
         {:else}
-          {#each noStockOrders as entry (entry.order.orderId)}
+          {#each noStockOrders as entry (orderKey(entry.order))}
             {@const reason = entry.localState.reason}
             {@const photoCount = entry.localState.imageUrls.length}
             <OrderCard
@@ -262,7 +213,7 @@
 {#if selectedPending}
   <ProcessOrderDialog
     order={selectedPending}
-    variantChanges={stateMap.get(selectedPending.orderId)?.variantChanges}
+    variantChanges={stateMap.get(orderKey(selectedPending))?.variantChanges}
     onClose={() => selectedPending = null}
     onProcessed={handleProcessed}
   />

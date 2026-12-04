@@ -1,12 +1,9 @@
 <script lang="ts">
-  import { replacementFor, type Order } from '$lib/modules/dashboard/data'
-  import OrderItemRow from '$lib/modules/dashboard/components/OrderItemRow.svelte'
-  import { noStockReasonLabels, type LocalOrderState } from '../data'
+  import type { Order } from '$lib/orders/order'
+  import OrderItems from '$lib/orders/components/OrderItems.svelte'
+  import { orderProcessingService } from '$lib/orders/order-processing.service'
+  import { noStockReasonLabels, type LocalOrderState } from '$lib/orders/order-state'
   import ImageLightbox from '$lib/components/ImageLightbox.svelte'
-
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || (typeof window !== 'undefined'
-    ? `${window.location.protocol}//${window.location.hostname}:3001`
-    : 'http://localhost:3001')
 
   let { order, localState, onClose }: {
     order: Order
@@ -62,9 +59,7 @@
     <div class="px-4 py-3 border-b border-grey-100">
       <div class="text-xs text-grey-300 mb-2">#{order.orderId} · {order.buyerName || '-'}</div>
       <div class="divide-y divide-slate-200">
-        {#each order.items as item, index}
-          <OrderItemRow {item} replacement={replacementFor(order.items, index, localState.variantChanges ?? [])} />
-        {/each}
+        <OrderItems items={order.items} variantChanges={localState.variantChanges} />
       </div>
     </div>
 
@@ -85,11 +80,11 @@
             {#each localState.imageUrls as url, i}
               <button
                 class="w-full aspect-square rounded-lg overflow-hidden border border-grey-100 bg-grey-50"
-                onclick={() => { lightboxUrl = `${API_BASE}/api/images/${url}`; lightboxAlt = `รูปแนบ ${i + 1}` }}
+                onclick={() => { lightboxUrl = orderProcessingService.imageUrl(url); lightboxAlt = `รูปแนบ ${i + 1}` }}
                 aria-label="ดูรูปภาพ {i + 1}"
               >
                 <img
-                  src="{API_BASE}/api/images/{url}"
+                  src={orderProcessingService.imageUrl(url)}
                   alt="รูปแนบ {i + 1}"
                   class="w-full h-full object-cover"
                 />

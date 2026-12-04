@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { OrderItem } from '../data'
+  import { formatVariant, type OrderItem } from '../order'
 
   let { item, replacement, emphasizeQuantity = false, onOpenImage }: {
     item: OrderItem
@@ -8,10 +8,7 @@
     onOpenImage?: (src: string, alt: string) => void
   } = $props()
   let failedImage = $state('')
-  const originalVariant = $derived(
-    item.variantOptions?.map(option => `${option.label} ${option.value}`).join(' · ') ||
-      item.variant || 'ไม่มีตัวเลือก'
-  )
+  const originalVariant = $derived(formatVariant(item))
   const variantValueStyle = $derived(
     emphasizeQuantity ? 'font-bold text-primary-500 sm:text-2xl' : 'font-semibold text-rose-800 sm:text-xl'
   )

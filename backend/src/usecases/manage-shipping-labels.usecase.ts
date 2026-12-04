@@ -1,17 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import type { Order, OrderShipping } from '../domain/entities.js'
-import type { OrderGateway } from '../domain/ports.js'
+import { isOrderFeedFor, platformNames, type Order, type OrderShipping } from '../domain/entities.js'
+import type { PlatformAccount } from '../domain/platform-account.js'
 import {
-  ShippingLabelError, type ShippingLabelDocument, type ShippingLabelDraft, type ShippingLabelGateway,
-  type ShippingLabelIntent, type ShippingLabelLinePort, type ShippingLabelRecord, type ShippingLabelRendererPort, type ShippingLabelStorePort,
+  lineImageLifetimeSeconds, ShippingLabelError, type ShippingLabelDocument, type ShippingLabelDraft,
+  type ShippingLabelIntent, type ShippingLabelLinePort, type ShippingLabelRecord, type ShippingLabelStorePort,
 } from '../domain/shipping-label.js'
 import type { FetchOrdersUseCase } from './fetch-orders.usecase.js'
 
-interface ShippingAccount {
-  name: string
-  orders: OrderGateway
+interface ShippingAccount extends Pick<PlatformAccount, 'name' | 'platform' | 'orders' | 'labels' | 'labelRenderer'> {
   latest: Pick<FetchOrdersUseCase, 'getLatest'>
-  labels: ShippingLabelGateway
 }
 
 export class ManageShippingLabelsUseCase {
@@ -20,14 +17,14 @@ export class ManageShippingLabelsUseCase {
   constructor(
     private accounts: Map<string, ShippingAccount>,
     private store: ShippingLabelStorePort,
-    private renderer: ShippingLabelRendererPort,
     private line?: ShippingLabelLinePort,
   ) {}
 
   list() {
-    return this.store.list([...this.accounts.keys()]).map(record => ({
-      ...record.order, accountId: record.accountId, accountName: this.account(record.accountId).name, platform: 'shopee',
-    }))
+    return this.store.list([...this.accounts.keys()]).map(record => {
+      const account = this.account(record.accountId)
+      return { ...record.order, accountId: record.accountId, accountName: account.name, platform: account.platform }
+    })
   }
 
   lineDeliveries() {
@@ -36,12 +33,20 @@ export class ManageShippingLabelsUseCase {
       .map(({ accountId, order }) => ({ accountId, orderId: order.orderId }))
   }
 
+  labelActivity() {
+    return this.store.list([...this.accounts.keys()]).flatMap(record => {
+      const lineDelivered = !!(record.lineDelivered || record.lineDelivery === 'accepted')
+      if (!record.firstCreatedAt && !record.imageVersion && !lineDelivered) return []
+      return [{ accountId: record.accountId, orderId: record.order.orderId, lineDelivered }]
+    })
+  }
+
   get(accountId: string, orderId: string): ShippingLabelDocument {
     const account = this.account(accountId)
     const record = this.store.get(accountId, orderId)
     const orders = account.latest.getLatest().toShipOrders
     const order = this.find(orders, orderId) ?? record?.order
-    if (!order?.shipping) throw new ShippingLabelError('ไม่พบข้อมูลจัดส่งของออเดอร์นี้ กรุณาซิงก์จาก Shopee', 404)
+    if (!order?.shipping) throw new ShippingLabelError(`ไม่พบข้อมูลจัดส่งของออเดอร์นี้ กรุณาซิงก์จาก ${platformNames[account.platform]}`, 404)
     const hasPdf = this.store.hasPdf(accountId, orderId)
     const shipping = hasPdf ? { ...order.shipping, arranged: true } : order.shipping
     const names = this.store.getNames(accountId)
@@ -49,8 +54,9 @@ export class ManageShippingLabelsUseCase {
       productId && Object.hasOwn(names, productId) ? [[productId, names[productId]]] : []))
     return {
       carrier: shipping.carrier,
+      presentation: account.labels.presentation(shipping),
       arranged: shipping.arranged,
-      blockReason: this.blockReason(shipping),
+      blockReason: account.labels.blockReason(shipping),
       record,
       rememberedNames,
       hasPdf,
@@ -61,29 +67,38 @@ export class ManageShippingLabelsUseCase {
     const account = this.account(accountId)
     const order = await this.freshOrder(account, accountId, orderId)
     const shipping = order.shipping!
-    this.ensureSupported(shipping)
-    if (shipping.carrier !== 'express' || shipping.arranged) return { arranged: shipping.arranged, options: [] }
-    return { arranged: false, options: await account.labels.pickupOptions(orderId) }
+    this.ensureSupported(account, shipping)
+    return account.labels.pickupOptions(orderId, shipping)
   }
 
   rememberName(accountId: string, orderId: string, index: number, name: string) {
     const account = this.account(accountId)
     const order = this.find(account.latest.getLatest().toShipOrders, orderId) ?? this.store.get(accountId, orderId)?.order
     const productId = order?.items[index]?.productId
-    if (!productId || !/^\d+$/.test(productId)) throw new ShippingLabelError('สินค้านี้ยังไม่มีรหัสสำหรับจำชื่อ', 422)
+    if (!productId) throw new ShippingLabelError('สินค้านี้ยังไม่มีรหัสสำหรับจำชื่อ', 422)
     this.store.rememberName(accountId, productId, name)
   }
 
-  imagePath(accountId: string, orderId: string, version?: string) {
+  imagePath(accountId: string, orderId: string) {
     this.account(accountId)
     const record = this.store.get(accountId, orderId)
-    if (!record?.imageVersion || (version !== undefined && record.imageVersion !== version)) {
+    if (!record?.imageVersion) {
       throw new ShippingLabelError('ยังไม่มีไฟล์ใบปะหน้าสำหรับออเดอร์นี้', 404)
     }
     return this.store.artifactPath(accountId, orderId, 'png')
   }
 
-  async generate(accountId: string, orderId: string, draft: ShippingLabelDraft, intent: ShippingLabelIntent) {
+  lineImagePath(accountId: string, orderId: string, version: string) {
+    this.account(accountId)
+    const archive = this.store.archivedImagePath(accountId, orderId, version)
+    if (archive) return archive
+    if (this.store.get(accountId, orderId)?.imageVersion === version) {
+      return this.store.artifactPath(accountId, orderId, 'png')
+    }
+    throw new ShippingLabelError('ยังไม่มีไฟล์ใบปะหน้าสำหรับออเดอร์นี้', 404)
+  }
+
+  async generate(accountId: string, orderId: string, draft: ShippingLabelDraft, intent: ShippingLabelIntent, jobId?: string) {
     const key = `${accountId}/${orderId}`
     if (this.running.has(key)) throw new ShippingLabelError('กำลังสร้างใบปะหน้าของออเดอร์นี้')
     const account = this.account(accountId)
@@ -93,35 +108,36 @@ export class ManageShippingLabelsUseCase {
       const hasPdf = this.store.hasPdf(accountId, orderId)
       const order = hasPdf && saved ? saved.order : await this.freshOrder(account, accountId, orderId)
       const shipping = order.shipping!
-      this.ensureSupported(shipping)
+      this.ensureSupported(account, shipping)
       if (!hasPdf && !shipping.arranged && intent === 'read-label') {
-        throw new ShippingLabelError('Shopee ยังแสดงออเดอร์นี้ว่ายังไม่ดำเนินการ กรุณาตรวจสถานะแล้วเปิดฟอร์มใหม่')
+        throw new ShippingLabelError(`${platformNames[account.platform]} ยังแสดงออเดอร์นี้ว่ายังไม่ดำเนินการ กรุณาตรวจสถานะแล้วเปิดฟอร์มใหม่`)
       }
       if (draft.lines.length !== order.items.length) throw new ShippingLabelError('รายการสินค้าเปลี่ยนแล้ว กรุณาเปิดฟอร์มใหม่', 422)
-      this.renderer.preflight(draft.text, shipping.carrier)
+      account.labelRenderer.preflight(draft.text, shipping.carrier)
+      if (saved?.imageVersion) this.store.archiveImage(accountId, orderId, saved.imageVersion)
       let record: ShippingLabelRecord = {
-        ...saved, ...draft, accountId, order,
+        ...saved, ...draft, accountId, order, jobId,
         pickup: draft.pickup ?? saved?.pickup,
         imageVersion: undefined,
         lineDelivery: undefined,
+        lineStartedAt: undefined,
+        lineDestinationKey: undefined,
         lineDelivered: saved?.lineDelivery === 'accepted' ? true : saved?.lineDelivered,
       }
       this.store.save(record)
       if (!hasPdf) {
         if (saved?.confirmationPending && !shipping.arranged) {
-          throw new ShippingLabelError('ยังยืนยันผลการจัดส่งครั้งก่อนไม่ได้ กรุณาตรวจใน Seller Centre ก่อน')
+          throw new ShippingLabelError(`ยังยืนยันผลการจัดส่งครั้งก่อนไม่ได้ กรุณาตรวจใน ${platformNames[account.platform]} ก่อน`)
         }
-        const candidates = shipping.arranged
-          ? await account.labels.download(orderId, shipping)
-          : await account.labels.arrange(orderId, shipping, draft.pickup, () => {
-            record = { ...record, confirmationPending: true }
-            this.store.save(record)
-          })
+        const candidates = await account.labels.getDocument(orderId, shipping, draft.pickup, () => {
+          record = { ...record, confirmationPending: true }
+          this.store.save(record)
+        })
         let received = false
         let documentError: ShippingLabelError | undefined
         for (const pdf of candidates) {
           try {
-            await this.renderer.checkDocument(pdf, orderId)
+            await account.labelRenderer.checkDocument(pdf, orderId)
           } catch (error) {
             if (error instanceof ShippingLabelError) documentError ??= error
             continue
@@ -143,7 +159,7 @@ export class ManageShippingLabelsUseCase {
 
       const renderedAt = new Date().toISOString()
       const firstCreatedAt = saved?.firstCreatedAt ?? renderedAt
-      const rendered = await this.renderer.render(
+      const rendered = await account.labelRenderer.render(
         this.store.readPdf(accountId, orderId), orderId, shipping.carrier, draft.text, renderedAt,
       )
       const imageVersion = randomUUID()
@@ -157,7 +173,10 @@ export class ManageShippingLabelsUseCase {
         complete.lineDelivery = 'failed'
         try {
           if (rendered.image.length > 10_000_000) throw new Error('PNG exceeds LINE size limit')
-          await this.line.sendImage(accountId, orderId, imageVersion)
+          complete.lineStartedAt = Date.now()
+          complete.lineDestinationKey = this.line.destinationKey
+          this.store.save(complete)
+          await this.line.sendImage(accountId, orderId, imageVersion, complete.lineStartedAt)
           complete.lineDelivery = 'accepted'
           complete.lineDelivered = true
         } catch {
@@ -172,17 +191,47 @@ export class ManageShippingLabelsUseCase {
     }
   }
 
+  async retryLine(accountId: string, orderId: string, imageVersion: string) {
+    this.account(accountId)
+    const key = `${accountId}/${orderId}`
+    if (this.running.has(key)) throw new ShippingLabelError('ใบปะหน้าของออเดอร์นี้กำลังทำงาน')
+    const record = this.store.get(accountId, orderId)
+    if (!record || record.imageVersion !== imageVersion || !this.store.hasImage(accountId, orderId)) {
+      throw new ShippingLabelError('ไม่พบรูปฉบับนี้ กรุณาเปิดใบปะหน้าล่าสุด', 404)
+    }
+    if (record.lineDelivery === 'accepted') return record
+    if (!this.line?.sendingEnabled) throw new ShippingLabelError('ยังไม่ได้ตั้งค่าการส่งใบปะหน้าทาง LINE', 503)
+    if (!record.lineStartedAt || Date.now() >= record.lineStartedAt + lineImageLifetimeSeconds * 1000) {
+      throw new ShippingLabelError('ส่งรูปเดิมซ้ำไม่ได้ กรุณาตรวจแชต LINE ก่อนเลือกสร้างรูปใหม่', 422)
+    }
+    if (record.lineDestinationKey !== this.line.destinationKey) {
+      throw new ShippingLabelError('การตั้งค่าปลายทาง LINE เปลี่ยนแล้ว กรุณาตรวจแชตก่อนเลือกสร้างรูปใหม่', 409)
+    }
+    this.running.add(key)
+    try {
+      await this.line.sendImage(accountId, orderId, imageVersion, record.lineStartedAt)
+      const updated = { ...record, lineDelivery: 'accepted', lineDelivered: true } as const
+      this.store.save(updated)
+      return updated
+    } finally {
+      this.running.delete(key)
+    }
+  }
+
   private account(accountId: string) {
     const account = this.accounts.get(accountId)
-    if (!account) throw new ShippingLabelError('ไม่พบบัญชี Shopee นี้', 404)
+    if (!account) throw new ShippingLabelError('ไม่พบบัญชีร้านค้านี้', 404)
     return account
   }
 
   private async freshOrder(account: ShippingAccount, accountId: string, orderId: string) {
     const result = await account.orders.fetchAll()
-    if (result.accountId !== accountId) throw new ShippingLabelError('กรุณาเชื่อมบัญชี Shopee และซิงก์ออเดอร์', 503)
+    const platform = platformNames[account.platform]
+    if (!isOrderFeedFor(result, accountId, account.platform)) {
+      throw new ShippingLabelError(`กรุณาเชื่อมบัญชี ${platform} และซิงก์ออเดอร์`, 503)
+    }
     const order = this.find(result.toShipOrders, orderId)
-    if (!order?.shipping) throw new ShippingLabelError('ไม่พบออเดอร์หรือช่องทางจัดส่งล่าสุดใน Shopee', 404)
+    if (!order?.shipping) throw new ShippingLabelError(`ไม่พบออเดอร์หรือช่องทางจัดส่งล่าสุดใน ${platform}`, 404)
     return order
   }
 
@@ -195,15 +244,8 @@ export class ManageShippingLabelsUseCase {
     return order
   }
 
-  private ensureSupported(shipping: OrderShipping) {
-    const reason = this.blockReason(shipping)
+  private ensureSupported(account: ShippingAccount, shipping: OrderShipping) {
+    const reason = account.labels.blockReason(shipping)
     if (reason) throw new ShippingLabelError(reason)
-  }
-
-  private blockReason(shipping: OrderShipping) {
-    if (shipping.multiplePackages) return 'ออเดอร์นี้มีหลายพัสดุ กรุณาจัดการใบปะหน้าใน Seller Centre'
-    if (!shipping.arranged && shipping.carrier !== 'express' && shipping.pickupOnly) {
-      return 'Shopee มีเฉพาะ Pickup สำหรับออเดอร์นี้ กรุณาจัดการใน Seller Centre'
-    }
   }
 }

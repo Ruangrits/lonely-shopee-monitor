@@ -1,73 +1,88 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte'
-  import { shopeeOrderService } from '$lib/core/services/shopee-order-service'
-  import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
-  import { shippingLabelService } from './shipping-label.service'
-  import type { Order } from '$lib/modules/dashboard/data'
-  import type { LocalOrderState } from '$lib/modules/order-processing/data'
-  import OrderCard from '$lib/modules/dashboard/components/OrderCard.svelte'
+  import { formatThaiTime } from '$lib/core/format-time'
+  import { onMount } from 'svelte'
+  import { createOrderFeed, emptyOrdersMessage, type AccountSync } from '$lib/orders/orders.service'
+  import { labelJobStatus, shippingLabelService, type LabelDraft, type LabelJob } from './shipping-label.service'
+  import { flattenAccountOrders, orderKey, type Order } from '$lib/orders/order'
+  import { hasUnresolvedShopeeStates, type LocalOrderState } from '$lib/orders/order-state'
+  import OrderCard from '$lib/orders/components/OrderCard.svelte'
+  import LegacyOrderNotice from '$lib/orders/components/LegacyOrderNotice.svelte'
+  import OrderSyncStatus from '$lib/orders/components/OrderSyncStatus.svelte'
   import AdminTabFilter from './components/AdminTabFilter.svelte'
   import AdminActionSheet from './components/AdminActionSheet.svelte'
   import ShippingLabelDialog from './components/ShippingLabelDialog.svelte'
+  import ShippingLabelQueuePanel from './components/ShippingLabelQueuePanel.svelte'
 
   interface OrderEntry { order: Order; localState: LocalOrderState | null }
 
   const showCompletedTab = false
 
-  let loggedIn = $state(false)
+  let accounts = $state<AccountSync[]>([])
   let loading = $state(true)
   let initError = $state('')
 
-  let shopeeOrders = $state<Order[]>([])
+  let marketplaceOrders = $state<Order[]>([])
   let localStates = $state<LocalOrderState[]>([])
   let archivedOrders = $state<Order[]>([])
+  let generatedLabelOrders = $state(new Set<string>())
   let lineDeliveredOrders = $state(new Set<string>())
   let activeTab = $state<'pending' | 'with_stock' | 'no_stock' | 'admin_completed'>('pending')
   let selectedEntry = $state<OrderEntry | null>(null)
   let labelEntry = $state<OrderEntry | null>(null)
-  let syncing = $state(false)
-  let lastSyncedAt = $state('')
+  let retryDraft = $state<LabelDraft>()
+  const syncing = $derived(accounts.some(account => account.status === 'syncing'))
+  const lastSyncedAt = $derived(accounts.flatMap(account => account.lastSuccessAt ? [account.lastSuccessAt] : []).sort().at(-1))
   let syncError = $state('')
-  let syncInterval: ReturnType<typeof setInterval> | null = null
-  let lineSentOrderId = $state('')
+  const knownArranged = new Set<string>()
+  let labelToast = $state<{ orderId: string; text: string; queued: boolean }>()
   let lineToastTimeout: ReturnType<typeof setTimeout> | undefined
+  let jobs = $state<LabelJob[]>([])
+  let jobsLoadError = $state('')
+  let jobActionError = $state('')
+  let jobBusyId = $state<string>()
+  let jobsTimer: ReturnType<typeof setInterval> | undefined
+  let loadingJobs = false
+  let jobsRevision = 0
+  let disposed = false
+  const submittedJobs = new Set<string>()
+  const jobMap = $derived(new Map(jobs.map(job => [orderKey(job), job])))
+  const openJob = $derived(labelEntry ? jobMap.get(orderKey(labelEntry.order)) : undefined)
 
-  const stateMap = $derived(new Map(localStates.map(s => [s.orderId, s])))
-  const orderKey = (order: Pick<Order, 'accountId' | 'orderId'>) => `${order.accountId ?? ''}/${order.orderId}`
+  const stateMap = $derived(new Map(localStates.map(state => [orderKey(state), state])))
 
   const pendingOrders = $derived(
-    shopeeOrders
-      .filter(o => { const ls = stateMap.get(o.orderId); return !ls || ls.state === 'pending' })
-      .map(o => ({ order: o, localState: stateMap.get(o.orderId) ?? null }) satisfies OrderEntry)
+    marketplaceOrders
+      .filter(o => { const ls = stateMap.get(orderKey(o)); return !ls || ls.state === 'pending' })
+      .map(o => ({ order: o, localState: stateMap.get(orderKey(o)) ?? null }) satisfies OrderEntry)
   )
 
   const withStockOrders = $derived(
-    shopeeOrders.flatMap(o => {
-      const ls = stateMap.get(o.orderId)
+    marketplaceOrders.flatMap(o => {
+      const ls = stateMap.get(orderKey(o))
       return ls?.state === 'with_stock' ? [{ order: { ...o, status: 'มีของ' }, localState: ls }] : []
     })
   )
 
   const noStockOrders = $derived(
-    shopeeOrders.flatMap(o => {
-      const ls = stateMap.get(o.orderId)
+    marketplaceOrders.flatMap(o => {
+      const ls = stateMap.get(orderKey(o))
       return ls?.state === 'no_stock' ? [{ order: { ...o, status: 'ไม่มีของ' }, localState: ls }] : []
     })
   )
 
   const adminCompletedOrders = $derived.by(() => {
-    const current = new Map(shopeeOrders.map(order => [orderKey(order), order]))
+    const current = new Map(marketplaceOrders.map(order => [orderKey(order), order]))
     const archived = archivedOrders.filter(order => !current.has(orderKey(order)))
     const fromLocalState = localStates.filter(ls => ls.state === 'admin_completed').map(ls => {
-      const found = shopeeOrders.find(o => o.orderId === ls.orderId) ?? archived.find(o => o.orderId === ls.orderId)
+      const found = current.get(orderKey(ls)) ?? archived.find(order => orderKey(order) === orderKey(ls))
       const order: Order = found
         ? { ...found, status: 'เสร็จสิ้น' }
-        : { orderId: ls.orderId, buyerName: '', orderTime: ls.processedAt, items: [], status: 'เสร็จสิ้น' }
+        : { accountId: ls.accountId, orderId: ls.orderId, buyerName: '', orderTime: ls.processedAt, items: [], status: 'เสร็จสิ้น' }
       return { order, localState: ls }
     })
     const included = new Set(fromLocalState.map(entry => orderKey(entry.order)))
     return [...fromLocalState, ...archived.flatMap(order => included.has(orderKey(order)) ? [] : [{
-      order: { ...order, status: 'เสร็จสิ้น' }, localState: stateMap.get(order.orderId) ?? null,
+      order: { ...order, status: 'เสร็จสิ้น' }, localState: stateMap.get(orderKey(order)) ?? null,
     }])]
   })
 
@@ -84,63 +99,119 @@
     if (orders) archivedOrders = orders
   }
 
-  async function updateLineDeliveries() {
-    const deliveries = await shippingLabelService.lineDeliveries().catch(() => undefined)
-    if (deliveries) {
-      lineDeliveredOrders = new Set([...lineDeliveredOrders, ...deliveries.map(orderKey)])
+  async function updateLabelActivity() {
+    const activity = await shippingLabelService.activity().catch(() => undefined)
+    if (activity) {
+      generatedLabelOrders = new Set([...generatedLabelOrders, ...activity.map(orderKey)])
+      lineDeliveredOrders = new Set([...lineDeliveredOrders, ...activity.filter(entry => entry.lineDelivered).map(orderKey)])
     }
   }
 
-  function labelChanged(order: Order, hasPdf: boolean, lineDelivered: boolean) {
+  function labelChanged(order: Pick<Order, 'accountId' | 'orderId'>, hasPdf: boolean, lineDelivered: boolean, labelGenerated: boolean) {
+    if (labelGenerated) generatedLabelOrders = new Set([...generatedLabelOrders, orderKey(order)])
     if (lineDelivered) lineDeliveredOrders = new Set([...lineDeliveredOrders, orderKey(order)])
     if (hasPdf) {
-      shopeeOrders = shopeeOrders.map(current => orderKey(current) === orderKey(order) && current.shipping
+      knownArranged.add(orderKey(order))
+      marketplaceOrders = marketplaceOrders.map(current => orderKey(current) === orderKey(order) && current.shipping
         ? { ...current, shipping: { ...current.shipping, arranged: true }, status: 'ดำเนินการแล้ว' }
         : current)
     }
     void updateArchive()
   }
 
-  function showLineSentToast(orderId: string) {
+  function showLabelToast(orderId: string, text: string, queued = false) {
     clearTimeout(lineToastTimeout)
-    lineSentOrderId = orderId
-    lineToastTimeout = setTimeout(() => { lineSentOrderId = '' }, 3000)
+    labelToast = { orderId, text, queued }
+    lineToastTimeout = setTimeout(() => { labelToast = undefined }, 3000)
   }
 
-  async function sync() {
-    if (syncing) return
-    syncing = true
-    syncError = ''
+  async function updateJobs() {
+    if (loadingJobs || disposed) return
+    loadingJobs = true
+    const revision = jobsRevision
     try {
-      console.log('[Admin] sync: calling refreshOrders() → POST /api/orders/refresh')
-      // Refresh orders from Shopee (Playwright — may take 10–30s)
-      const refreshPromise = shopeeOrderService.refreshOrders().promise
-      // Load local order states in parallel (fast)
-      const statesPromise = orderProcessingService.getOrderStates().promise
-
-      const [ordersResult, statesResult] = await Promise.all([refreshPromise, statesPromise, updateArchive(), updateLineDeliveries()])
-
-      if (ordersResult.isRight) {
-        const data = ordersResult.getRight()
-        const accounts = data.accounts ?? []
-        const orders = accounts.flatMap(acc =>
-          acc.toShipOrders.map(o => ({ ...o, accountId: acc.accountId, accountName: acc.accountName, platform: acc.platform }))
-        )
-        shopeeOrders = [...new Map(orders.map(order => [orderKey(order), order])).values()]
-        lastSyncedAt = accounts.map(account => account.scrapedAt).sort()[0] ?? ''
-        console.log('[Admin] refreshOrders OK — orders:', shopeeOrders.length)
-      } else {
-        console.warn('[Admin] refreshOrders failed (Left)', ordersResult)
-        syncError = 'ดึงออเดอร์จาก Shopee ไม่สำเร็จ'
+      const latest = await shippingLabelService.jobs()
+      if (disposed || revision !== jobsRevision) return
+      for (const job of latest) {
+        if (job.state !== 'completed' && job.state !== 'failed') continue
+        const previous = jobMap.get(orderKey(job))
+        if (previous?.id !== job.id || previous.state !== job.state) {
+          labelChanged(job, !!job.hasPdf, !!job.lineAccepted, !!job.imageVersion)
+        }
+        if (submittedJobs.delete(job.id) && job.lineAccepted) {
+          showLabelToast(job.orderId, 'ส่งรูปเข้าไลน์เรียบร้อยแล้ว')
+        }
       }
-      if (statesResult.isRight) localStates = statesResult.getRight()
-    } catch (e) {
-      console.error('[Admin] sync threw:', e)
-      syncError = 'เชื่อมต่อ backend ไม่ได้'
+      jobs = latest
+      jobsLoadError = ''
+    } catch {
+      if (!disposed) jobsLoadError = 'โหลดสถานะคิวใบปะหน้าไม่ได้ ระบบจะลองโหลดอีกครั้ง'
     } finally {
-      syncing = false
+      loadingJobs = false
     }
   }
+
+  function jobQueued(job: LabelJob) {
+    jobsRevision++
+    jobs = [job, ...jobs.filter(entry => orderKey(entry) !== orderKey(job))]
+    if (job.state === 'queued' || job.state === 'running') {
+      submittedJobs.add(job.id)
+      showLabelToast(job.orderId, 'เพิ่มเข้าคิวใบปะหน้าแล้ว', true)
+    } else {
+      labelChanged(job, !!job.hasPdf, !!job.lineAccepted, !!job.imageVersion)
+      if (job.lineAccepted) showLabelToast(job.orderId, 'ส่งรูปเข้าไลน์เรียบร้อยแล้ว')
+    }
+  }
+
+  async function editFailedJob(job: LabelJob) {
+    jobBusyId = job.id
+    jobActionError = ''
+    try {
+      const key = orderKey(job)
+      const detail = await shippingLabelService.job(job)
+      if (detail.id !== job.id || detail.state !== 'failed' || !detail.draft) {
+        void updateJobs()
+        return
+      }
+      const order = marketplaceOrders.find(entry => orderKey(entry) === key) ??
+        (await shippingLabelService.list()).find(entry => orderKey(entry) === key)
+      if (!order) throw new Error('หาออเดอร์นี้ไม่พบ กรุณาโหลดออเดอร์ล่าสุดหรือตรวจใน Seller Centre')
+      retryDraft = detail.draft
+      labelEntry = { order, localState: stateMap.get(key) ?? null }
+    } catch (error) {
+      jobActionError = error instanceof Error ? error.message : 'เปิดฟอร์มสำหรับงานนี้ไม่ได้'
+    } finally {
+      jobBusyId = undefined
+    }
+  }
+
+  async function retryLineJob(job: LabelJob) {
+    jobBusyId = job.id
+    jobActionError = ''
+    try {
+      jobQueued(await shippingLabelService.retryLine(job))
+    } catch (error) {
+      jobActionError = error instanceof Error ? error.message : 'เพิ่มงานส่ง LINE เข้าคิวไม่ได้'
+    } finally {
+      jobBusyId = undefined
+    }
+  }
+
+  const feed = createOrderFeed(snapshot => {
+    accounts = snapshot.accountSync
+    marketplaceOrders = flattenAccountOrders(snapshot.accounts).map(order => knownArranged.has(orderKey(order)) && order.shipping
+      ? { ...order, shipping: { ...order.shipping, arranged: true }, status: 'ดำเนินการแล้ว' }
+      : order)
+    localStates = snapshot.states
+    initError = accounts.length ? '' : 'ยังไม่มีบัญชีร้านค้าที่ตั้งค่าไว้'
+    syncError = ''
+    loading = false
+  }, () => {
+    const message = 'โหลดข้อมูลออเดอร์ไม่ได้ ระบบจะลองใหม่อีกครั้ง'
+    if (accounts.length) syncError = message
+    else initError = message
+    loading = false
+  })
 
   function reasonLabel(reason: string | undefined): string {
     if (reason === 'out_of_stock') return 'สินค้าหมด'
@@ -148,39 +219,18 @@
     return ''
   }
 
-  function formatTime(iso: string): string {
-    if (!iso) return ''
-    try {
-      return new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
-    } catch { return '' }
-  }
-
-  async function init() {
-    loading = true
-    initError = ''
-    const either = await shopeeOrderService.getAuthStatus().promise
-    if (either.isRight) {
-      loggedIn = either.getRight().loggedIn
-      if (!loggedIn) {
-        initError = 'ยังไม่ได้ login Shopee — กรุณาตรวจสอบ SHOPEE_USERNAME/PASSWORD ใน .env แล้ว restart backend'
-      }
-    } else {
-      initError = 'ไม่สามารถเชื่อมต่อ backend ได้ — กรุณาตรวจสอบว่า backend กำลังทำงานอยู่'
+  onMount(() => {
+    feed.start()
+    void updateJobs()
+    void updateArchive()
+    void updateLabelActivity()
+    jobsTimer = setInterval(updateJobs, 3000)
+    return () => {
+      disposed = true
+      feed.stop()
+      clearInterval(jobsTimer)
+      clearTimeout(lineToastTimeout)
     }
-    loading = false
-  }
-
-  onMount(async () => {
-    await init()
-    if (loggedIn) {
-      sync()
-      syncInterval = setInterval(sync, 5 * 60 * 1000)
-    }
-  })
-
-  onDestroy(() => {
-    if (syncInterval) { clearInterval(syncInterval); syncInterval = null }
-    clearTimeout(lineToastTimeout)
   })
 </script>
 
@@ -188,21 +238,23 @@
   <div class="flex items-center justify-center min-h-screen">
     <div class="flex flex-col items-center gap-3">
       <div class="w-8 h-8 border-3 border-primary-300 border-t-transparent rounded-full animate-spin"></div>
-      <div class="text-sm text-grey-300">กำลังเชื่อมต่อ Shopee...</div>
+      <div class="text-sm text-grey-300">กำลังเปิดรายการออเดอร์…</div>
     </div>
   </div>
-{:else if !loggedIn}
-  <div class="flex items-center justify-center min-h-screen">
+{:else if !accounts.length}
+  <div class="flex items-center justify-center px-3 pt-10 pb-2">
     <div class="max-w-md p-6 bg-white rounded-xl shadow-lg text-center">
       <div class="flex flex-col gap-4">
         <h1 class="text-lg font-bold text-slate-950">ออเดอร์และการจัดส่ง</h1>
         <div class="p-3 bg-danger-50 text-danger-200 rounded-lg text-sm">{initError}</div>
         <div class="text-xs text-grey-200">
-          ตั้งค่า SHOPEE_USERNAME และ SHOPEE_PASSWORD ในไฟล์ backend/.env แล้ว restart backend
+          ตรวจสอบการตั้งค่าและการเข้าสู่ระบบของบัญชีร้านค้า
         </div>
       </div>
     </div>
   </div>
+  <ShippingLabelQueuePanel {jobs} error={jobActionError || jobsLoadError} busyId={jobBusyId}
+    onEdit={() => jobActionError = 'เชื่อมบัญชีร้านค้าแล้วโหลดหน้าอีกครั้งเพื่อแก้ใบปะหน้า'} onRetry={retryLineJob} />
 {:else}
 
 <div class="min-h-screen bg-grey-50">
@@ -214,14 +266,14 @@
           <h1 class="text-lg font-bold leading-tight text-slate-950 sm:text-2xl">ออเดอร์และการจัดส่ง</h1>
           {#if lastSyncedAt}
             <p class="mt-1 text-xs leading-snug text-slate-600" role="status">
-              อัปเดตล่าสุด <time datetime={lastSyncedAt} class="tabular-nums">{formatTime(lastSyncedAt)} น.</time>
+              อัปเดตล่าสุด <time datetime={lastSyncedAt} class="tabular-nums">{formatThaiTime(lastSyncedAt)} น.</time>
             </p>
           {/if}
         </div>
         <button
           type="button"
           class="inline-flex min-h-11 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-primary-500 px-3 text-sm font-semibold text-white hover:bg-[#b0174a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-500 disabled:bg-slate-100 disabled:text-slate-600 sm:px-4"
-          onclick={sync}
+          onclick={feed.sync}
           disabled={syncing}
           aria-busy={syncing}
           aria-label={syncing ? 'กำลังโหลดออเดอร์…' : 'โหลดออเดอร์ล่าสุด'}
@@ -234,18 +286,24 @@
       {#if syncError}
         <p class="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800" role="status">{syncError}</p>
       {/if}
+      {#if hasUnresolvedShopeeStates(marketplaceOrders, stateMap)}
+        <LegacyOrderNotice />
+      {/if}
     </div>
     <div role="status" class="pointer-events-none absolute inset-x-0 top-full mx-auto mt-2 flex max-w-3xl justify-center px-3">
-      {#if lineSentOrderId}
-        <p class="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-800 px-4 py-3 text-center text-base font-bold text-white shadow-md sm:w-auto">
+      {#if labelToast}
+        <p class="flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-center text-base font-bold text-white shadow-md sm:w-auto {labelToast.queued ? 'bg-slate-800' : 'bg-emerald-800'}">
           <span class="material-icons-outlined md-20 shrink-0" aria-hidden="true">check_circle</span>
-          <span>ส่งรูปเข้าไลน์เรียบร้อยแล้ว<span class="sr-only"> ออเดอร์ {lineSentOrderId}</span></span>
+          <span>{labelToast.text}<span class="sr-only"> ออเดอร์ {labelToast.orderId}</span></span>
         </p>
       {/if}
     </div>
   </header>
 
+  <ShippingLabelQueuePanel {jobs} error={jobActionError || jobsLoadError} busyId={jobBusyId} onEdit={editFailedJob} onRetry={retryLineJob} />
+
   <div class="mx-auto max-w-3xl px-3 pt-3 sm:px-5 sm:pt-4 lg:px-3">
+    <OrderSyncStatus {accounts} />
     <AdminTabFilter
       {activeTab}
       pendingCount={pendingOrders.length}
@@ -261,17 +319,23 @@
     {#if displayedOrders.length === 0}
       <div class="text-center py-16 text-grey-300">
         <div class="text-4xl mb-3">📋</div>
-        <div class="text-sm">ไม่มีรายการ</div>
+        <div class="text-sm">{emptyOrdersMessage(accounts, 'ไม่มีรายการ')}</div>
       </div>
     {:else}
       {#each displayedOrders as entry (orderKey(entry.order))}
+        {@const job = jobMap.get(orderKey(entry.order))}
+        {@const labelInProgress = job?.kind === 'generate' && (job.state === 'queued' || job.state === 'running')}
         <button
           class="w-full text-left hover:opacity-90 transition-opacity focus:outline-none focus:ring-2 focus:ring-primary-300 rounded-xl flex flex-col gap-1.5"
           onclick={() => selectedEntry = entry}
           aria-label="จัดการออเดอร์ {entry.order.orderId}"
         >
           <OrderCard order={entry.order} variantChanges={entry.localState?.variantChanges}
-            lineDelivered={lineDeliveredOrders.has(orderKey(entry.order))} adminHeader />
+            lineDelivered={lineDeliveredOrders.has(orderKey(entry.order))}
+            labelGenerated={generatedLabelOrders.has(orderKey(entry.order))} {labelInProgress} adminHeader />
+          {#if job && job.state !== 'completed' && !labelInProgress}
+            <span class="rounded-lg px-3 py-1.5 text-xs font-semibold {job.state === 'failed' ? 'bg-red-50 text-red-800' : 'bg-slate-100 text-slate-700'}">{labelJobStatus(job)}</span>
+          {/if}
           {#if entry.localState?.reason || entry.localState?.note}
             <div class="w-full bg-white border border-grey-100 rounded-xl px-3 py-2 flex flex-col gap-1">
               {#if entry.localState.reason}
@@ -306,18 +370,19 @@
     onClose={() => selectedEntry = null}
     onUpdated={(state) => {
       selectedEntry = null
-      if (state) localStates = [...localStates.filter(entry => entry.orderId !== state.orderId), state]
-      else void sync()
+      if (state) localStates = [...localStates.filter(entry => orderKey(entry) !== orderKey(state)), state]
+      void feed.read()
     }}
-    onLabel={() => { labelEntry = selectedEntry; selectedEntry = null }}
+    onLabel={() => { retryDraft = undefined; labelEntry = selectedEntry; selectedEntry = null }}
   />
 {/if}
 {#if labelEntry}
   {@const currentLabelEntry = labelEntry}
   <ShippingLabelDialog order={labelEntry.order} localState={labelEntry.localState}
+    draft={retryDraft} jobActive={openJob?.state === 'queued' || openJob?.state === 'running'}
     onClose={() => labelEntry = null}
-    onChanged={(hasPdf, lineDelivered) => labelChanged(currentLabelEntry.order, hasPdf, lineDelivered)}
-    onLineSent={() => showLineSentToast(currentLabelEntry.order.orderId)} />
+    onChanged={(hasPdf, lineDelivered, labelGenerated) => labelChanged(currentLabelEntry.order, hasPdf, lineDelivered, labelGenerated)}
+    onQueued={jobQueued} />
 {/if}
 
 {/if}

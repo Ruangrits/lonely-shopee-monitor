@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createCanvas, GlobalFonts, type Canvas } from '@napi-rs/canvas'
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import { ShippingLabelError } from '../../domain/shipping-label.js'
-import type { ShippingCarrier } from '../../domain/entities.js'
+import type { ShippingLabelRendererPort } from '../../domain/shipping-label.js'
 
 const dpi = 300
 const scale = dpi / 72
@@ -27,8 +27,8 @@ export interface LabelSize {
   heightMm: number
 }
 
-export class ShippingLabelRenderer {
-  preflight(text: string, carrier: ShippingCarrier) {
+export class ShopeeShippingLabelRenderer implements ShippingLabelRendererPort {
+  preflight(text: string, carrier: string) {
     // All three reference labels leave about 291 pt after a single item.
     this.layout(createCanvas(1, 1), text, carrier, 537, 291)
   }
@@ -38,7 +38,7 @@ export class ShippingLabelRenderer {
     return { widthMm: layout.width * 25.4 / 72, heightMm: layout.height * 25.4 / 72 }
   }
 
-  async render(pdf: Buffer, orderId: string, carrier: ShippingCarrier, text: string, renderedAt: string) {
+  async render(pdf: Buffer, orderId: string, carrier: string, text: string, renderedAt: string) {
     const { canvas, width, height, top, bottom } = await this.readPage(pdf, orderId)
     const context = canvas.getContext('2d')
     const lines = this.layout(canvas, text, carrier, width - 56, bottom - top)
@@ -55,7 +55,7 @@ export class ShippingLabelRenderer {
     return { image: withPrintResolution(canvas.toBuffer('image/png')), widthMm: width * 25.4 / 72, heightMm: height * 25.4 / 72 }
   }
 
-  private layout(canvas: Canvas, text: string, carrier: ShippingCarrier, width: number, height: number) {
+  private layout(canvas: Canvas, text: string, carrier: string, width: number, height: number) {
     if (!thaiFont) throw new ShippingLabelError('ไม่พบแบบอักษรภาษาไทยบน backend', 503)
     const values = text.trim().split(/\r?\n/).map(line => line.trim())
     if (!values.some(Boolean) || (carrier === 'express' && pickupHeader.some((header, index) => values[index] !== header))) {
@@ -64,7 +64,7 @@ export class ShippingLabelRenderer {
     const context = canvas.getContext('2d')
     context.textBaseline = 'alphabetic'
     const lines = values.map((line, index) => {
-      const size = carrier === 'express' && index < 2 ? 33 : 29
+      const size = carrier === 'express' && index < 2 ? 28 : 24
       const font = `600 ${size}px "${thaiFont}"`
       context.font = font
       const bounds = context.measureText(line)
@@ -72,7 +72,7 @@ export class ShippingLabelRenderer {
         throw new ShippingLabelError('ข้อความกว้างเกินใบปะหน้า กรุณาแบ่งบรรทัดหรือย่อข้อความ', 422)
       }
       const { actualBoundingBoxAscent: ascent, actualBoundingBoxDescent: descent } = bounds
-      return { text: line, font, descent, height: line ? Math.max(size + 9, ascent + descent + 8) : 15 }
+      return { text: line, font, descent, height: line ? Math.max(size + 5, ascent + descent + 4) : 10 }
     })
     if (lines.reduce((sum, line) => sum + line.height, 0) > height) {
       throw new ShippingLabelError('ข้อความไม่พอดีในใบเดียว กรุณาย่อหรือตัดข้อความ', 422)

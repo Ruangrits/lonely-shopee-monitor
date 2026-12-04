@@ -5,6 +5,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { ShippingLabelStore } from '../dist/infrastructure/shipping-label/shipping-label.store.js'
 import { ManageShippingLabelsUseCase } from '../dist/usecases/manage-shipping-labels.usecase.js'
+import { ShopeeShippingLabelGateway } from '../dist/platforms/shopee/shopee-shipping-label.gateway.js'
 
 const accountId = 'shop-one'
 const orderId = '261100TEST01'
@@ -86,36 +87,82 @@ function setup(t, { arranged = false, carrier = 'spx', multiplePackages = false 
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }))
   const store = new ShippingLabelStore(temp)
   const order = {
-    orderId, buyerName: '', orderTime: '', status: '',
+    orderId, buyerName: '', orderTime: '', status: 'ยังไม่ดำเนินการ',
     items: [{ productId: '123', productName: 'สินค้า', variant: 'สีฟ้า', quantity: 1, imageUrl: '' }],
     shipping: { arranged, carrier, multiplePackages, pickupOnly: false, packageNumber: 'package-1' },
   }
-  const result = { accountId, toShipOrders: [order] }
+  const result = { accountId, platform: 'shopee', toShipOrders: [order] }
   const calls = { arrange: 0, download: 0, pickup: undefined }
+  const shopee = new ShopeeShippingLabelGateway({})
   const labels = {
-    async arrange(_orderId, _shipping, pickup, beforeConfirm) {
+    blockReason: shipping => shopee.blockReason(shipping),
+    presentation: shipping => shopee.presentation(shipping),
+    async getDocument(_orderId, shipping, pickup, beforeConfirm) {
+      if (shipping.arranged) {
+        calls.download++
+        return [originalPdf]
+      }
       calls.arrange++
       calls.pickup = pickup
       beforeConfirm()
       order.shipping.arranged = true
       return [originalPdf]
     },
-    async download() { calls.download++; return [originalPdf] },
-    async pickupOptions() { return [{ date: '23-11-2026 จันทร์', times: ['12:30 - 15:30'] }] },
+    async pickupOptions() {
+      return { arranged: false, options: [{ date: '23-11-2026 จันทร์', times: ['12:30 - 15:30'] }] }
+    },
   }
   const renderer = {
     preflight() {},
     async checkDocument() {},
     async render() { return { image, widthMm: 210, heightMm: 297 } },
   }
-  function service() {
-    return new ManageShippingLabelsUseCase(new Map([[accountId, {
-      name: 'Shop One', latest: { getLatest: () => result },
-      orders: { async fetchAll() { return result } }, labels,
-    }]]), store, renderer)
+  const account = {
+    name: 'Shop One', platform: 'shopee', latest: { getLatest: () => result },
+    orders: { async fetchAll() { return result } }, labels, labelRenderer: renderer,
   }
-  return { store, order, result, calls, labels, renderer, service }
+  const service = () => new ManageShippingLabelsUseCase(new Map([[accountId, account]]), store)
+  return { store, order, result, calls, labels, renderer, account, service }
 }
+
+test('each account uses its own document gateway and renderer even when order numbers match', async t => {
+  const { store, account, order, calls } = setup(t, { arranged: true })
+  const otherAccountId = 'fixture-other-shop'
+  const otherOrder = { ...order, shipping: { ...order.shipping, carrier: 'fixture-carrier', multiplePackages: true } }
+  const otherResult = { accountId: otherAccountId, platform: 'lazada', toShipOrders: [otherOrder] }
+  const otherPdf = Buffer.from('%PDF-other')
+  const otherImage = Buffer.from('PNG-other')
+  const otherAccount = {
+    name: 'Fixture shop', platform: 'lazada',
+    orders: { async fetchAll() { return otherResult } },
+    latest: { getLatest: () => otherResult },
+    labels: {
+      blockReason: () => undefined,
+      presentation: () => ({
+        carrierName: 'Fixture carrier', requiresPickupSlot: true,
+        packingTextPrefix: ['รายการแพ็ก'], arrangeActionLabel: 'นัดรับและสร้างใบ',
+      }),
+      async getDocument(id, shipping) {
+        assert.equal(id, orderId)
+        assert.equal(shipping.carrier, 'fixture-carrier')
+        return [otherPdf]
+      },
+    },
+    labelRenderer: {
+      preflight() {},
+      async checkDocument(pdf) { assert.deepEqual(pdf, otherPdf) },
+      async render() { return { image: otherImage, widthMm: 100, heightMm: 150 } },
+    },
+  }
+  const service = new ManageShippingLabelsUseCase(new Map([[accountId, account], [otherAccountId, otherAccount]]), store)
+  assert.equal(service.get(otherAccountId, orderId).presentation.carrierName, 'Fixture carrier')
+  await Promise.all([accountId, otherAccountId].map(id => service.generate(id, orderId, input, 'read-label')))
+  assert.equal(calls.download, 1)
+  assert.deepEqual(fs.readFileSync(service.imagePath(accountId, orderId)), image)
+  assert.deepEqual(fs.readFileSync(service.imagePath(otherAccountId, orderId)), otherImage)
+  assert.deepEqual(new Map(service.list().map(entry => [entry.accountId, entry.platform])),
+    new Map([[accountId, 'shopee'], [otherAccountId, 'lazada']]))
+})
 
 test('an order outside the current feed can re-render its original PDF', async t => {
   const monday = new Date('2026-11-23T16:59:00Z')
@@ -159,7 +206,9 @@ test('read-label intent cannot accidentally confirm a fresh unprocessed order', 
 
 test('uncertain Shopee confirmation remains guarded across backend restarts', async t => {
   const { store, order, calls, labels, service } = setup(t)
-  labels.arrange = async (_orderId, _shipping, _pickup, beforeConfirm) => {
+  const getDocument = labels.getDocument
+  labels.getDocument = async (id, shipping, pickup, beforeConfirm) => {
+    if (shipping.arranged) return getDocument(id, shipping, pickup, beforeConfirm)
     calls.arrange++
     beforeConfirm()
     throw new Error('lost connection')

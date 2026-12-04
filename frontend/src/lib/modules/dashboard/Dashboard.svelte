@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { shopeeOrderService } from '$lib/core/services/shopee-order-service'
-	import type { OrderSummary, Order, AccountResult } from './data'
+	import { formatThaiTime } from '$lib/core/format-time'
+	import { ordersService } from '$lib/orders/orders.service'
+	import { flattenAccountOrders, orderKey, type OrderSummary, type Order, type AccountResult } from '$lib/orders/order'
 	import TabFilter from './components/TabFilter.svelte'
-	import OrderCard from './components/OrderCard.svelte'
+	import OrderCard from '$lib/orders/components/OrderCard.svelte'
 	import { onMount } from 'svelte'
 
 	let summary = $state<OrderSummary>({ toShip: 0, toShipUnprocessed: 0, toShipProcessed: 0 })
@@ -20,50 +21,28 @@
 
 	function mergeAccounts(accounts: AccountResult[]) {
 		const merged: OrderSummary = { toShip: 0, toShipUnprocessed: 0, toShipProcessed: 0 }
-		const allOrders: Order[] = []
 
 		for (const acc of accounts) {
 			merged.toShip += acc.summary.toShip
 			merged.toShipUnprocessed += acc.summary.toShipUnprocessed
 			merged.toShipProcessed += acc.summary.toShipProcessed
-
-			for (const order of acc.toShipOrders) {
-				allOrders.push({ ...order, accountName: acc.accountName, platform: acc.platform })
-			}
 		}
 
 		summary = merged
-		toShipOrders = allOrders
+		toShipOrders = flattenAccountOrders(accounts)
 		if (accounts.length > 0 && accounts[0].scrapedAt) {
 			lastScrapedAt = accounts[0].scrapedAt
 		}
 	}
 
-	async function loadData() {
-		const either = await shopeeOrderService.getSummary().promise
-		if (either.isRight) {
-			const data = either.getRight()
-			mergeAccounts(data.accounts || [])
-		}
-	}
-
 	async function handleRefresh() {
 		refreshing = true
-		const either = await shopeeOrderService.refreshOrders().promise
+		const either = await ordersService.refreshOrders().promise
 		if (either.isRight) {
 			const data = either.getRight()
 			mergeAccounts(data.accounts || [])
 		}
 		refreshing = false
-	}
-
-	function formatTime(iso: string): string {
-		if (!iso) return ''
-		try {
-			return new Date(iso).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
-		} catch {
-			return ''
-		}
 	}
 
 	onMount(() => {
@@ -79,7 +58,7 @@
 			<div>
 				<h1 class="text-xl sm:text-2xl font-bold text-grey-400">คำสั่งซื้อที่รอจัดส่ง</h1>
 				{#if lastScrapedAt}
-					<span class="text-grey-200 text-xs mt-1">อัปเดต: {formatTime(lastScrapedAt)}</span>
+					<span class="text-grey-200 text-xs mt-1">อัปเดต: {formatThaiTime(lastScrapedAt)}</span>
 				{/if}
 			</div>
 			<button
@@ -110,7 +89,7 @@
 					<div class="text-sm">ไม่มีคำสั่งซื้อในหมวดนี้</div>
 				</div>
 			{:else}
-				{#each filteredOrders as order (order.orderId)}
+				{#each filteredOrders as order (orderKey(order))}
 					<OrderCard {order} />
 				{/each}
 			{/if}

@@ -3,19 +3,17 @@ import { Router } from 'express'
 import multer from 'multer'
 import fs from 'fs'
 import path from 'path'
+import { accountIdPattern, orderDirectoryName, orderIdPattern, type OrderReference } from '../domain/order-reference.js'
 import type { OrderStateStore, LocalOrderState, VariantChange } from '../infrastructure/order-state.store.js'
 
 export const IMAGE_BASE = process.env.IMAGE_DIR || '/Volumes/public/lonely-monitor/image-verify'
 
-function getUploadDir(orderId: string): string {
-  if (!orderId || !/^[a-zA-Z0-9_-]+$/.test(orderId)) {
-    throw new Error(`Invalid orderId: ${orderId}`)
-  }
+function getUploadDir({ accountId, orderId }: OrderReference): string {
   const now = new Date()
   const dd = String(now.getDate()).padStart(2, '0')
   const mm = String(now.getMonth() + 1).padStart(2, '0')
   const yyyy = now.getFullYear()
-  return path.join(IMAGE_BASE, `${dd}-${mm}-${yyyy}`, orderId)
+  return path.join(IMAGE_BASE, `${dd}-${mm}-${yyyy}`, accountId ?? '', orderDirectoryName(orderId))
 }
 
 const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
@@ -30,8 +28,9 @@ const upload = multer({
   storage: multer.diskStorage({
     destination: (req, _file, cb) => {
       try {
-        const orderId = Array.isArray(req.params.orderId) ? req.params.orderId[0] : req.params.orderId
-        const dir = getUploadDir(orderId)
+        const order = req.res?.locals.orderReference as OrderReference | undefined
+        if (!order) throw new Error('Missing order reference')
+        const dir = getUploadDir(order)
         fs.mkdirSync(dir, { recursive: true })
         cb(null, dir)
       } catch (err) {
@@ -56,7 +55,35 @@ const upload = multer({
 
 const VALID_STATES = ['pending', 'with_stock', 'no_stock', 'admin_completed']
 const VALID_REASONS = ['out_of_stock', 'different_variant']
-const SAFE_ID = /^[a-zA-Z0-9_-]+$/
+
+export interface OrderAccountLookup {
+  hasAccount(accountId: string): boolean
+  legacyOwner(orderId: string): string | undefined
+  hasUnresolvedLegacyState?(order: OrderReference): boolean
+  verifyPackingOrder?(order: OrderReference): Promise<{ status: number; error: string } | undefined>
+}
+
+function registerOrderReference(router: Router, accounts: OrderAccountLookup) {
+  router.param('orderId', (req, res, next, orderId: string) => {
+    const { accountId } = req.query
+    if (!orderIdPattern.test(orderId) ||
+        (accountId !== undefined && (typeof accountId !== 'string' || !accountIdPattern.test(accountId)))) {
+      res.status(400).json({ error: 'Invalid order reference' })
+      return
+    }
+    if (accountId !== undefined && !accounts.hasAccount(accountId)) {
+      res.status(404).json({ error: 'Order account not found' })
+      return
+    }
+    const order = { orderId, accountId: accountId ?? accounts.legacyOwner(orderId) }
+    if (accounts.hasUnresolvedLegacyState?.(order)) {
+      res.status(409).json({ error: 'ยังยืนยันบัญชีของข้อมูล Shopee เดิมไม่ได้ กรุณาซิงก์ออเดอร์ก่อนบันทึก' })
+      return
+    }
+    res.locals.orderReference = order
+    next()
+  })
+}
 
 interface ValidatedBody {
   error?: string
@@ -88,8 +115,15 @@ function validateOrderStateBody(body: Record<string, unknown>): ValidatedBody {
   }
 }
 
-export function createOrderStateRoutes(store: OrderStateStore) {
+export function createOrderStateRoutes(store: OrderStateStore, accounts: OrderAccountLookup) {
   const router = Router()
+  registerOrderReference(router, accounts)
+
+  function verifyStockChange(order: OrderReference, state: string | undefined) {
+    if ((state === 'with_stock' || state === 'no_stock') && store.get(order)?.state !== state) {
+      return accounts.verifyPackingOrder?.(order)
+    }
+  }
 
   router.get('/', (_req, res) => {
     try {
@@ -111,12 +145,8 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
   })
 
-  router.post('/:orderId/processing', (req, res) => {
-    const { orderId } = req.params
-    if (!SAFE_ID.test(orderId)) {
-      res.status(400).json({ error: 'Invalid orderId' })
-      return
-    }
+  router.post('/:orderId/processing', async (req, res) => {
+    const order: OrderReference = res.locals.orderReference
     try {
       const { state, reason, imageUrls, note, error } = validateOrderStateBody(req.body ?? {})
       if (error || !Array.isArray(imageUrls) ||
@@ -127,7 +157,9 @@ export function createOrderStateRoutes(store: OrderStateStore) {
         res.status(400).json({ error: error || 'Invalid processing status or missing photos' })
         return
       }
-      const existing = store.get(orderId)
+      const unavailable = await verifyStockChange(order, state)
+      if (unavailable) { res.status(unavailable.status).json({ error: unavailable.error }); return }
+      const existing = store.get(order)
       if (existing && existing.state !== 'pending' &&
           (state !== existing.state || reason !== existing.reason)) {
         res.status(409).json({ error: 'Order status has already changed' })
@@ -137,7 +169,7 @@ export function createOrderStateRoutes(store: OrderStateStore) {
       const localState: LocalOrderState = existing && existing.state !== 'pending'
         ? { ...existing, imageUrls: mergedImages }
         : {
-            orderId, state, reason: reason as LocalOrderState['reason'], imageUrls: mergedImages,
+            ...order, state, reason: reason as LocalOrderState['reason'], imageUrls: mergedImages,
             note: note === undefined ? existing?.note : note.trim() || undefined,
             processedAt: new Date().toISOString(),
             variantChanges: existing?.variantChanges,
@@ -151,20 +183,19 @@ export function createOrderStateRoutes(store: OrderStateStore) {
   })
 
   router.put('/:orderId/images', (req, res) => {
-    const { orderId } = req.params
+    const order: OrderReference = res.locals.orderReference
     const { add, remove } = req.body ?? {}
-    if (!SAFE_ID.test(orderId) ||
-        !Array.isArray(add) || !add.every(url => typeof url === 'string') ||
+    if (!Array.isArray(add) || !add.every(url => typeof url === 'string') ||
         !Array.isArray(remove) || !remove.every(url => typeof url === 'string')) {
       res.status(400).json({ error: 'Invalid image update' })
       return
     }
     try {
-      const existing = store.get(orderId)
+      const existing = store.get(order)
       const removed = new Set<string>(remove)
       const imageUrls = [...new Set([...(existing?.imageUrls ?? []).filter(url => !removed.has(url)), ...add])]
       if (existing || imageUrls.length) {
-        store.set({ ...(existing ?? { orderId, state: 'pending', processedAt: new Date().toISOString() }), imageUrls })
+        store.set({ ...(existing ?? { ...order, state: 'pending', processedAt: new Date().toISOString() }), imageUrls })
       }
       res.json({ imageUrls })
     } catch (err) {
@@ -173,26 +204,24 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
   })
 
-  router.post('/:orderId', (req, res) => {
-    if (!SAFE_ID.test(req.params.orderId)) {
-      res.status(400).json({ error: 'Invalid orderId' })
-      return
-    }
+  router.post('/:orderId', async (req, res) => {
+    const order: OrderReference = res.locals.orderReference
     try {
-      const { orderId } = req.params
       const validated = validateOrderStateBody(req.body)
       if (validated.error) {
         res.status(400).json({ error: validated.error })
         return
       }
+      const unavailable = await verifyStockChange(order, validated.state)
+      if (unavailable) { res.status(unavailable.status).json({ error: unavailable.error }); return }
       const localState: LocalOrderState = {
-        orderId,
+        ...order,
         state: validated.state as LocalOrderState['state'],
         reason: validated.reason as LocalOrderState['reason'],
         imageUrls: validated.imageUrls ?? [],
         note: validated.note?.trim() || undefined,
         processedAt: new Date().toISOString(),
-        variantChanges: store.get(orderId)?.variantChanges,
+        variantChanges: store.get(order)?.variantChanges,
       }
       store.set(localState)
       res.status(201).json(localState)
@@ -202,21 +231,19 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
   })
 
-  router.put('/:orderId', (req, res) => {
-    if (!SAFE_ID.test(req.params.orderId)) {
-      res.status(400).json({ error: 'Invalid orderId' })
-      return
-    }
+  router.put('/:orderId', async (req, res) => {
+    const order: OrderReference = res.locals.orderReference
     try {
-      const { orderId } = req.params
       const validated = validateOrderStateBody(req.body)
       if (validated.error) {
         res.status(400).json({ error: validated.error })
         return
       }
-      const existing = store.get(orderId)
+      const unavailable = await verifyStockChange(order, validated.state)
+      if (unavailable) { res.status(unavailable.status).json({ error: unavailable.error }); return }
+      const existing = store.get(order)
       const localState: LocalOrderState = {
-        orderId,
+        ...order,
         state: validated.state as LocalOrderState['state'],
         reason: validated.reason as LocalOrderState['reason'],
         imageUrls: validated.imageUrls ?? [],
@@ -233,11 +260,7 @@ export function createOrderStateRoutes(store: OrderStateStore) {
   })
 
   router.put('/:orderId/variants', (req, res) => {
-    const { orderId } = req.params
-    if (!SAFE_ID.test(orderId)) {
-      res.status(400).json({ error: 'Invalid orderId' })
-      return
-    }
+    const order: OrderReference = res.locals.orderReference
     const changes: unknown = req.body?.variantChanges
     if (!Array.isArray(changes)) {
       res.status(400).json({ error: 'variantChanges must be an array' })
@@ -266,9 +289,9 @@ export function createOrderStateRoutes(store: OrderStateStore) {
     }
 
     try {
-      const existing = store.get(orderId)
+      const existing = store.get(order)
       const localState: LocalOrderState = {
-        ...(existing ?? { orderId, state: 'pending', imageUrls: [], processedAt: new Date().toISOString() }),
+        ...(existing ?? { ...order, state: 'pending', imageUrls: [], processedAt: new Date().toISOString() }),
         variantChanges,
       }
       store.set(localState)
@@ -280,19 +303,15 @@ export function createOrderStateRoutes(store: OrderStateStore) {
   })
 
   router.delete('/:orderId', (req, res) => {
-    if (!SAFE_ID.test(req.params.orderId)) {
-      res.status(400).json({ error: 'Invalid orderId' })
-      return
-    }
+    const order: OrderReference = res.locals.orderReference
     try {
-      const orderId = req.params.orderId
-      const existing = store.get(orderId)
+      const existing = store.get(order)
       if (existing?.variantChanges?.length) {
-        store.set({ orderId, state: 'pending', imageUrls: [], processedAt: new Date().toISOString(), variantChanges: existing.variantChanges })
+        store.set({ ...order, state: 'pending', imageUrls: [], processedAt: new Date().toISOString(), variantChanges: existing.variantChanges })
         res.json({ ok: true })
         return
       }
-      const existed = store.delete(orderId)
+      const existed = store.delete(order)
       if (!existed) {
         res.status(404).json({ error: 'Order state not found' })
         return
@@ -308,8 +327,9 @@ export function createOrderStateRoutes(store: OrderStateStore) {
   return router
 }
 
-export function createUploadRoutes() {
+export function createUploadRoutes(accounts: OrderAccountLookup) {
   const router = Router()
+  registerOrderReference(router, accounts)
 
   router.post('/:orderId', upload.array('images'), (req, res) => {
     try {

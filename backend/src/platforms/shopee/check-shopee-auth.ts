@@ -1,11 +1,11 @@
-import type { AuthGateway } from '../domain/ports.js'
+import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
 
-export class CheckAuthUseCase {
+export class CheckShopeeAuth {
   private checking?: Promise<{ loggedIn: boolean }>
   private verifying = false
 
   constructor(
-    private auth: AuthGateway,
+    private auth: Pick<ShopeeAuthGateway, 'runInSession' | 'launch' | 'login' | 'waitForVerification' | 'isActive'>,
     private username: string,
     private password: string,
   ) {}

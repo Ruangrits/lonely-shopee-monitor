@@ -1,16 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { replacementFor, type Order } from '$lib/modules/dashboard/data'
-  import type { LocalOrderState } from '$lib/modules/order-processing/data'
-  import { orderProcessingService } from '$lib/modules/order-processing/order-processing.service'
-  import { shippingLabelService, type LabelDocument, type PackingLine, type PickupOption } from '../shipping-label.service'
+  import { formatVariant, platformNames, replacementFor, type Order } from '$lib/orders/order'
+  import type { LocalOrderState } from '$lib/orders/order-state'
+  import { orderProcessingService } from '$lib/orders/order-processing.service'
+  import { labelPresentation, shippingLabelService, type LabelDocument, type LabelDraft, type LabelJob, type PackingLine, type PickupOption } from '../shipping-label.service'
 
-  let { order, localState, onClose, onChanged, onLineSent }: {
+  let { order, localState, draft, jobActive = false, onClose, onChanged, onQueued }: {
     order: Order
     localState: LocalOrderState | null
     onClose: () => void
-    onChanged: (hasPdf: boolean, lineDelivered: boolean) => void
-    onLineSent: () => void
+    onChanged: (hasPdf: boolean, lineDelivered: boolean, labelGenerated: boolean) => void
+    draft?: LabelDraft
+    jobActive?: boolean
+    onQueued: (job: LabelJob) => void
   } = $props()
 
   let dialog: HTMLDialogElement
@@ -34,21 +36,22 @@
   let generationError = $state('')
   let timeError = $state('')
   let feedback = $state('')
+  let requestId: string | undefined
+  const presentation = $derived(label && labelPresentation(label, order.platform))
+  const marketplace = $derived(order.platform ? platformNames[order.platform] : platformNames.shopee)
   const suggestedText = $derived([
-    ...(label?.carrier === 'express' ? ['นัดรับ', 'ไรเดอร์มารับ'] : []),
+    ...(presentation?.packingTextPrefix ?? []),
     ...lines.flatMap(line => [line.name.trim(), line.options.trim()].filter(Boolean)),
   ].join('\n'))
   const text = $derived(editedText ?? legacyText ?? suggestedText)
-  const needsPickup = $derived(label?.carrier === 'express' && !label.arranged && !label.hasPdf && !label.blockReason)
+  const needsPickup = $derived(label && presentation?.requiresPickupSlot && !label.arranged && !label.hasPdf && !label.blockReason)
   const times = $derived(options.find(option => option.date === date)?.times ?? [])
   const record = $derived(label?.record)
   const imageUrl = $derived(record?.imageVersion && record.text === text.trim()
     ? shippingLabelService.imageUrl(order, record.imageVersion) : '')
   const downloadUrl = $derived(imageUrl ? `${imageUrl}&download=1` : '')
-  const canGenerate = $derived(!!label && !label.blockReason && !!lines.length &&
+  const canGenerate = $derived(!jobActive && !!label && !label.blockReason && !!lines.length &&
     lines.every(line => !!line.name.trim()) && !!text.trim() && (!needsPickup || (date && times.includes(time))))
-
-  const carrierNames = { spx: 'SPX Express', flash: 'Flash Express', express: 'Express Delivery' }
 
   $effect(() => {
     const url = imageUrl
@@ -95,16 +98,21 @@
     error = ''
     try {
       label = await shippingLabelService.get(order)
-      lines = label.record?.lines.map(line => ({ ...line })) ?? order.items.map((item, index) => {
+      const rememberedNames = label.rememberedNames
+      const saved = draft ?? label.record
+      lines = saved?.lines.map(line => ({ ...line })) ?? order.items.map((item, index) => {
         const variant = replacementFor(order.items, index, localState?.variantChanges ?? []) ?? item.variant
+        const rememberedName = item.productId && Object.hasOwn(rememberedNames, item.productId)
+          ? rememberedNames[item.productId] : undefined
         return {
-          name: (item.productId && label?.rememberedNames[item.productId] || item.productName).slice(0, 200),
+          name: (rememberedName || item.productName).slice(0, 200),
           options: packingOptions(variant, item.quantity, item.unit),
         }
       })
-      const saved = label.record
       editedText = saved?.textMode === 'manual' ? saved.text : null
       legacyText = saved && !saved.textMode ? saved.text : null
+      date = saved?.pickup?.date ?? ''
+      time = saved?.pickup?.time ?? ''
       if (needsPickup) void loadTimes()
     } catch (cause) {
       error = message(cause)
@@ -142,7 +150,7 @@
       options = result.options.filter(option => option.times.length)
       if (!options.some(option => option.date === date)) date = ''
       if (!options.find(option => option.date === date)?.times.includes(time)) time = ''
-      if (!options.length) timeError = 'Shopee ยังไม่มีช่วงเวลาที่เปิดให้จอง'
+      if (!options.length) timeError = `${marketplace} ยังไม่มีช่วงเวลาที่เปิดให้จอง`
     } catch (cause) {
       timeError = message(cause)
     } finally {
@@ -172,17 +180,13 @@
     generationError = ''
     feedback = ''
     try {
-      const generated = await shippingLabelService.generate(order, {
+      const queued = await shippingLabelService.enqueue(order, {
         lines: lines.map(line => ({ ...line })), text,
         textMode: editedText !== null ? 'manual' : legacyText === null ? 'automatic' : undefined,
         pickup: needsPickup ? { date, time } : undefined,
-      }, label.hasPdf || label.arranged ? 'read-label' : 'arrange')
-      label = { ...label, arranged: true, hasPdf: true, record: generated }
-      onChanged(true, generated.lineDelivered === true || generated.lineDelivery === 'accepted')
-      if (generated.lineDelivery === 'accepted') {
-        dialog.close()
-        onLineSent()
-      }
+      }, label.hasPdf || label.arranged ? 'read-label' : 'arrange', requestId ??= crypto.randomUUID())
+      onQueued(queued)
+      dialog.close()
     } catch (cause) {
       generationError = message(cause)
       await refreshLabelStatus()
@@ -199,7 +203,10 @@
       if (updated) label = updated
       if (updated && imageUrl) generationError = ''
       if (needsPickup) void loadTimes()
-      if (label?.record) onChanged(label.hasPdf, label.record.lineDelivered === true || label.record.lineDelivery === 'accepted')
+      if (label?.record) {
+        onChanged(label.hasPdf, label.record.lineDelivered === true || label.record.lineDelivery === 'accepted',
+          !!(label.record.firstCreatedAt || label.record.imageVersion))
+      }
     } finally {
       checkingLabel = false
     }
@@ -260,7 +267,7 @@
   <header class="flex shrink-0 items-start justify-between gap-4 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
     <div>
       <h2 id="shipping-label-title" class="text-lg font-bold">ใบปะหน้าพัสดุ</h2>
-      <p class="mt-1 break-all text-sm text-slate-700">{order.orderId}{label ? ` · ${carrierNames[label.carrier]}` : ''}</p>
+      <p class="mt-1 break-all text-sm text-slate-700">{order.orderId}{label ? ` · ${presentation?.carrierName ?? label.carrier}` : ''}</p>
     </div>
     <button type="button" class="min-h-11 px-3 text-sm text-slate-700 hover:bg-slate-100" disabled={generating} onclick={() => dialog.close()}>ปิด</button>
   </header>
@@ -294,7 +301,7 @@
             <section class="space-y-2 border-b border-slate-200 pb-4 last:border-b-0">
               {#if item}
                 {@const replacement = replacementFor(order.items, index, localState?.variantChanges ?? [])}
-                {@const originalVariant = item.variantOptions?.map(({ label, value }) => `${label} ${value}`).join(' · ') || item.variant || 'ไม่มีตัวเลือก'}
+                {@const originalVariant = formatVariant(item)}
                 <div class="space-y-2.5">
                   <div class="flex items-start gap-3">
                     {#if item.imageUrl}
@@ -360,7 +367,7 @@
           {#if needsPickup}
             <fieldset class="space-y-2 border-t border-slate-200 pt-3" disabled={generating || loadingTimes}>
               <legend class="font-semibold">นัดรับสินค้า</legend>
-              {#if loadingTimes}<p class="text-sm text-slate-700" role="status">กำลังโหลดช่วงเวลาจาก Shopee…</p>{/if}
+              {#if loadingTimes}<p class="text-sm text-slate-700" role="status">กำลังโหลดช่วงเวลาจาก {marketplace}…</p>{/if}
               {#if timeError}<p class="text-sm text-red-800" role="alert">{timeError}</p>{/if}
               {#if options.length}
                 <label class="grid gap-1 text-sm font-medium">
@@ -427,11 +434,11 @@
           <button type="button" class="action" disabled={printing} onclick={print}>{printing ? 'กำลังเปิดหน้าพิมพ์…' : 'พิมพ์'}</button>
         {/if}
         <button class="action col-span-2 bg-primary-500 text-white hover:bg-primary-600" disabled={!canGenerate || generating || checkingLabel || loadingTimes}>
-          {generating ? 'กำลังทำใบปะหน้า…'
+          {generating ? 'กำลังเพิ่มเข้าคิว…'
+            : jobActive ? 'อยู่ในคิวทำใบปะหน้าแล้ว'
             : label.hasPdf ? 'สร้างรูปใหม่พร้อมส่งไลน์'
-            : label.arranged ? 'รับใบจาก Shopee และสร้างรูป'
-            : label.carrier === 'express' ? 'ยืนยันนัดรับและทำใบปะหน้า'
-            : 'ยืนยัน Drop Off และทำใบปะหน้า'}
+            : label.arranged ? `รับใบจาก ${marketplace} และสร้างรูป`
+            : presentation?.arrangeActionLabel}
         </button>
       </footer>
     </form>

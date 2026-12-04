@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ShopeeAuthGateway } from '../dist/infrastructure/shopee/shopee-auth.gateway.js'
-import { CheckAuthUseCase } from '../dist/usecases/check-auth.usecase.js'
+import { ShopeeAuthGateway } from '../dist/platforms/shopee/shopee-auth.gateway.js'
+import { CheckShopeeAuth } from '../dist/platforms/shopee/check-shopee-auth.js'
 
 test('concurrent auth checks open one session and leave verification in progress', async () => {
   const auth = new ShopeeAuthGateway('fixtures/shop-one')
@@ -18,7 +18,7 @@ test('concurrent auth checks open one session and leave verification in progress
     },
     waitForVerification: () => verification.promise,
   })
-  const check = new CheckAuthUseCase(auth, 'user', 'password')
+  const check = new CheckShopeeAuth(auth, 'user', 'password')
   assert.deepEqual(await Promise.all([check.execute(), check.execute()]), [
     { loggedIn: false }, { loggedIn: false },
   ])
@@ -48,7 +48,7 @@ test('a session restart waits for its account’s job and still runs if the job 
   let launches = 0
   first.isActive = () => launches > 0
   first.launch = async () => { launches++ }
-  const restarting = new CheckAuthUseCase(first, '', '').execute()
+  const restarting = new CheckShopeeAuth(first, '', '').execute()
   await second.runInSession(async () => assert.equal(launches, 0))
   release.resolve()
   const [, result] = await Promise.all([failed, restarting])

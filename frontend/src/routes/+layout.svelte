@@ -5,7 +5,7 @@
 </script>
 
 <svelte:head>
-	<title>Shopee Order Monitor</title>
+	<title>Lonely Order Monitor</title>
 </svelte:head>
 
 {@render children()}

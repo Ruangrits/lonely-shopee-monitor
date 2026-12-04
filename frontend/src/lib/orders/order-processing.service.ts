@@ -1,11 +1,9 @@
+import { API_BASE } from '$lib/core/api-base'
 import { Blizzard } from 'th-lonely-universe-web-lib/blizzard'
 import { Either } from 'th-lonely-universe-web-lib/fp'
 import type { Future } from 'th-lonely-universe-web-lib/async'
-import type { LocalOrderState } from './data'
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || (typeof window !== 'undefined'
-  ? `${window.location.protocol}//${window.location.hostname}:3001`
-  : 'http://localhost:3001')
+import type { LocalOrderState } from './order-state'
+import { orderRequestPath, type OrderReference } from './order'
 
 const client = Blizzard(API_BASE, { 'Content-Type': 'application/json' })
 
@@ -17,10 +15,10 @@ export const orderProcessingService = {
   },
 
   async saveProcessing(
-    orderId: string,
+    order: OrderReference,
     payload: { state: LocalOrderState['state']; reason?: LocalOrderState['reason']; imageUrls: string[] }
   ): Promise<LocalOrderState> {
-    const res = await fetch(`${API_BASE}/api/order-states/${orderId}/processing`, {
+    const res = await fetch(API_BASE + orderRequestPath('/api/order-states', order, '/processing'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -33,10 +31,10 @@ export const orderProcessingService = {
     return `${API_BASE}/api/images/${path}`
   },
 
-  async uploadImages(orderId: string, files: File[]): Promise<{ imageUrls: string[] }> {
+  async uploadImages(order: OrderReference, files: File[]): Promise<{ imageUrls: string[] }> {
     const formData = new FormData()
     for (const file of files) formData.append('images', file)
-    const res = await fetch(`${API_BASE}/api/uploads/${orderId}`, {
+    const res = await fetch(API_BASE + orderRequestPath('/api/uploads', order), {
       method: 'POST',
       body: formData,
     })
