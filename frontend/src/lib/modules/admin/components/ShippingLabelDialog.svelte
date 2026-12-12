@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import { formatVariant, platformNames, replacementFor, type Order } from '$lib/orders/order'
   import type { LocalOrderState } from '$lib/orders/order-state'
   import { orderProcessingService } from '$lib/orders/order-processing.service'
-  import { labelPresentation, shippingLabelService, type LabelDocument, type LabelDraft, type LabelJob, type PackingLine, type PickupOption } from '../shipping-label.service'
+  import { labelJobStatus, labelPresentation, shippingLabelService, type LabelDocument, type LabelDraft, type LabelJob, type PackingLine, type PickupOption } from '../shipping-label.service'
 
-  let { order, localState, draft, jobActive = false, onClose, onChanged, onQueued }: {
+  let { order, localState, draft, jobActive = false, failedJob, onClose, onChanged, onQueued }: {
     order: Order
     localState: LocalOrderState | null
     onClose: () => void
     onChanged: (hasPdf: boolean, lineDelivered: boolean, labelGenerated: boolean) => void
     draft?: LabelDraft
     jobActive?: boolean
+    failedJob?: LabelJob
     onQueued: (job: LabelJob) => void
   } = $props()
 
@@ -19,12 +20,22 @@
   let label = $state<LabelDocument>()
   let lines = $state<PackingLine[]>([])
   let editedText = $state<string | null>(null)
+  let photoKeys = $state<string[]>([])
+  let shownPhotos = $state(new Set<string>())
+  let previewOpen = $state(false)
+  let previewArea: HTMLElement | undefined = $state()
+  let checkingPreview = $state(false)
+  let checkedPreview = $state<{ url: string; signature: string }>()
+  let previewError = $state<{ message: string; signature: string; blocks: boolean }>()
+  let previewRequest: AbortController | undefined
+  let failedJobDismissed = $state(false)
   let legacyText = $state<string | null>(null)
   let options = $state<PickupOption[]>([])
   let date = $state('')
   let time = $state('')
   let loading = $state(true)
   let loadingTimes = $state(false)
+  let pickupChecked = $state(false)
   let generating = $state(false)
   let checkingLabel = $state(false)
   let printing = $state(false)
@@ -44,14 +55,30 @@
     ...lines.flatMap(line => [line.name.trim(), line.options.trim()].filter(Boolean)),
   ].join('\n'))
   const text = $derived(editedText ?? legacyText ?? suggestedText)
-  const needsPickup = $derived(label && presentation?.requiresPickupSlot && !label.arranged && !label.hasPdf && !label.blockReason)
+  const liveDocument = $derived(label?.liveDocument ?? (order.platform === 'shopee' && label?.carrier === 'express'))
+  const photos = $derived((label?.photos ?? []).filter(photo => {
+    const item = order.items[photo.index]
+    return item?.productName === photo.productName && item.imageUrl === photo.url && item.variant === photo.variant &&
+      !replacementFor(order.items, photo.index, localState?.variantChanges ?? [])
+  }))
+  const selectedPhotos = $derived(photos.filter(photo => photoKeys.includes(photo.key)))
+  const missingPhotoKeys = $derived(photoKeys.filter(key => !photos.some(photo => photo.key === key)))
+  const photoSignature = (keys: string[] = []) => [...keys].sort().join(',')
+  const previewSignature = $derived(JSON.stringify([text, photoSignature(photoKeys)]))
+  const showPickup = $derived(label && presentation?.requiresPickupSlot &&
+    (liveDocument || (!label.arranged && !label.hasPdf)) && !label.blockReason)
+  const needsPickup = $derived(showPickup && !label?.arranged)
   const times = $derived(options.find(option => option.date === date)?.times ?? [])
   const record = $derived(label?.record)
-  const imageUrl = $derived(record?.imageVersion && record.text === text.trim()
+  const imageUrl = $derived((!liveDocument || (label?.arranged && record?.livePickupVerified && !record.confirmationPending)) &&
+    record?.imageVersion && record.text === text &&
+    photoSignature(record.photoKeys) === photoSignature(photoKeys)
     ? shippingLabelService.imageUrl(order, record.imageVersion) : '')
   const downloadUrl = $derived(imageUrl ? `${imageUrl}&download=1` : '')
-  const canGenerate = $derived(!jobActive && !!label && !label.blockReason && !!lines.length &&
-    lines.every(line => !!line.name.trim()) && !!text.trim() && (!needsPickup || (date && times.includes(time))))
+  const previewBlocks = $derived(previewError?.signature === previewSignature && previewError.blocks)
+  const canGenerate = $derived(!jobActive && !!label && !label.blockReason && !previewBlocks && !missingPhotoKeys.length && !!lines.length &&
+    lines.every(line => !!line.name.trim()) && !!text.trim() && (!showPickup || pickupChecked) &&
+    (!needsPickup || (date && times.includes(time))))
 
   $effect(() => {
     const url = imageUrl
@@ -111,9 +138,10 @@
       })
       editedText = saved?.textMode === 'manual' ? saved.text : null
       legacyText = saved && !saved.textMode ? saved.text : null
+      photoKeys = saved?.photoKeys ?? []
       date = saved?.pickup?.date ?? ''
       time = saved?.pickup?.time ?? ''
-      if (needsPickup) void loadTimes()
+      if (showPickup) void loadTimes()
     } catch (cause) {
       error = message(cause)
     } finally {
@@ -124,6 +152,46 @@
   function useItemText() {
     editedText = null
     legacyText = null
+  }
+
+  function changePhoto(key: string, enabled: boolean) {
+    photoKeys = enabled ? [...photoKeys, key] : photoKeys.filter(selected => selected !== key)
+    failedJobDismissed = true
+  }
+
+  function currentDraft(): LabelDraft {
+    return {
+      lines: lines.map(line => ({ ...line })), text,
+      textMode: editedText !== null ? 'manual' : legacyText === null ? 'automatic' : undefined,
+      photoKeys: [...photoKeys],
+      pickup: needsPickup ? { date, time } : undefined,
+    }
+  }
+
+  async function showPreview() {
+    previewOpen = true
+    await tick()
+    previewArea?.scrollIntoView({ block: 'nearest' })
+    if (!label?.hasPdf || liveDocument || checkingPreview || !text.trim() || missingPhotoKeys.length) return
+    const signature = previewSignature
+    if (checkedPreview?.signature === signature) return
+    checkingPreview = true
+    const controller = new AbortController()
+    previewRequest = controller
+    try {
+      const image = await shippingLabelService.preview(order, currentDraft(), controller.signal)
+      if (controller.signal.aborted || signature !== previewSignature) return
+      if (checkedPreview) URL.revokeObjectURL(checkedPreview.url)
+      checkedPreview = { url: URL.createObjectURL(image), signature }
+      previewError = undefined
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        const issue = cause instanceof Error && 'issue' in cause ? cause.issue : undefined
+        previewError = { message: message(cause), signature, blocks: issue === 'packing-fit' }
+      }
+    } finally {
+      checkingPreview = false
+    }
   }
 
   function packingOptions(variant: string, quantity: number, unit = 'ชิ้น') {
@@ -138,15 +206,16 @@
   }
 
   async function loadTimes() {
+    if (loadingTimes) return
     loadingTimes = true
+    pickupChecked = false
     timeError = ''
     options = []
     try {
       const result = await shippingLabelService.pickupOptions(order)
-      if (result.arranged && label) {
-        label.arranged = true
-        return
-      }
+      if (label) label.arranged = result.arranged
+      pickupChecked = true
+      if (result.arranged) return
       options = result.options.filter(option => option.times.length)
       if (!options.some(option => option.date === date)) date = ''
       if (!options.find(option => option.date === date)?.times.includes(time)) time = ''
@@ -180,11 +249,8 @@
     generationError = ''
     feedback = ''
     try {
-      const queued = await shippingLabelService.enqueue(order, {
-        lines: lines.map(line => ({ ...line })), text,
-        textMode: editedText !== null ? 'manual' : legacyText === null ? 'automatic' : undefined,
-        pickup: needsPickup ? { date, time } : undefined,
-      }, label.hasPdf || label.arranged ? 'read-label' : 'arrange', requestId ??= crypto.randomUUID())
+      const queued = await shippingLabelService.enqueue(order, currentDraft(),
+        label.arranged || (label.hasPdf && !liveDocument) ? 'read-label' : 'arrange', requestId ??= crypto.randomUUID())
       onQueued(queued)
       dialog.close()
     } catch (cause) {
@@ -202,7 +268,7 @@
       const updated = await shippingLabelService.get(order).catch(() => undefined)
       if (updated) label = updated
       if (updated && imageUrl) generationError = ''
-      if (needsPickup) void loadTimes()
+      if (showPickup) void loadTimes()
       if (label?.record) {
         onChanged(label.hasPdf, label.record.lineDelivered === true || label.record.lineDelivery === 'accepted',
           !!(label.record.firstCreatedAt || label.record.imageVersion))
@@ -254,6 +320,10 @@
   onMount(() => {
     dialog.showModal()
     void load()
+    return () => {
+      previewRequest?.abort()
+      if (checkedPreview) URL.revokeObjectURL(checkedPreview.url)
+    }
   })
 </script>
 
@@ -284,6 +354,9 @@
       <div class="grid min-h-0 gap-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 lg:grid-cols-2">
         <fieldset class="min-w-0 space-y-4 disabled:opacity-75" disabled={generating}>
           <legend class="mb-2 font-semibold">รายการสินค้า</legend>
+          {#if label.photos}
+            <p class="text-xs text-slate-600">เปิดใส่รูปเฉพาะเมื่อรูปตรงกับสีหรือแบบที่สั่ง</p>
+          {/if}
           {#if localState?.imageUrls.length}
             <details open class="rounded-lg border border-slate-200 p-3">
               <summary class="cursor-pointer text-sm font-semibold">รูปจากหน้าร้าน ({localState.imageUrls.length})</summary>
@@ -302,15 +375,19 @@
               {#if item}
                 {@const replacement = replacementFor(order.items, index, localState?.variantChanges ?? [])}
                 {@const originalVariant = formatVariant(item)}
+                {@const photo = photos.find(candidate => candidate.index === index)}
                 <div class="space-y-2.5">
                   <div class="flex items-start gap-3">
                     {#if item.imageUrl}
                       <div class="w-12 shrink-0 overflow-hidden rounded-md border border-slate-200 bg-white">
-                        <img src={item.imageUrl} alt="" class="block size-12 object-contain" loading="lazy" />
+                        <img src={item.imageUrl} alt="" class="block size-12 object-contain" loading="lazy"
+                          onload={() => { if (photo) shownPhotos = new Set([...shownPhotos, photo.key]) }} />
                         {#if replacement}<p class="bg-slate-100 text-center text-xs text-slate-700">รูปเดิม</p>{/if}
                       </div>
                     {/if}
-                    <p class="min-w-0 self-center text-sm font-semibold leading-snug text-slate-950 [overflow-wrap:anywhere]">{item.productName}</p>
+                    <p class="min-w-0 flex-1 self-center text-sm font-semibold leading-snug text-slate-950 [overflow-wrap:anywhere]">
+                      {#if label.photos}<span class="mr-1 text-xs tabular-nums text-slate-600">#{index + 1}</span>{/if}{item.productName}
+                    </p>
                   </div>
                   <dl class="grid grid-cols-[minmax(0,1fr)_auto] overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
                     <div class="min-w-0 px-3 py-2 [overflow-wrap:anywhere]">
@@ -329,12 +406,24 @@
                       <dd class="mt-0.5 text-sm font-semibold tabular-nums text-slate-950">{item.quantity} {item.unit ?? 'ชิ้น'}</dd>
                     </div>
                   </dl>
+                  {#if photo}
+                    <label class="flex min-h-11 w-fit items-center gap-2 text-sm font-semibold text-slate-800">
+                      <input type="checkbox" role="switch" class="toggle toggle-sm text-primary-600"
+                        aria-label={`ยืนยันรูปตรงตัวเลือกและใส่รูปของรายการ ${index + 1}`}
+                        checked={photoKeys.includes(photo.key)}
+                        disabled={!photoKeys.includes(photo.key) && !shownPhotos.has(photo.key)}
+                        onchange={(event) => changePhoto(photo.key, event.currentTarget.checked)} />
+                      ใส่รูป
+                      {#if !shownPhotos.has(photo.key)}<span class="text-xs font-normal text-slate-600">รูปยังไม่พร้อมตรวจ</span>{/if}
+                    </label>
+                  {:else if label.photos}
+                    <p class="text-xs text-slate-600">ไม่มีรูปที่ยืนยันได้</p>
+                  {/if}
                 </div>
               {/if}
               <label class="grid gap-1 text-sm font-medium">
                 ชื่อสำหรับคนแพ็ค
-                <textarea class="field py-2" bind:value={line.name} required maxlength={200} rows={2}
-                  oninput={useItemText}></textarea>
+                <textarea class="field py-2" bind:value={line.name} required maxlength={200} rows={2}></textarea>
               </label>
               {#if item?.productId}
                 <button type="button" class="min-h-9 text-sm font-semibold text-primary-600 hover:underline disabled:opacity-60" disabled={savingName !== null || !line.name.trim()} onclick={() => remember(index)}>
@@ -343,8 +432,7 @@
               {/if}
               <label class="grid gap-1 text-sm font-medium">
                 ตัวเลือกและจำนวน
-                <textarea class="field py-2" bind:value={line.options} maxlength={300} rows={2}
-                  oninput={useItemText}></textarea>
+                <textarea class="field py-2" bind:value={line.options} maxlength={300} rows={2}></textarea>
               </label>
             </section>
           {/each}
@@ -355,43 +443,106 @@
             <label for="shipping-label-text" class="font-semibold">ข้อความบนใบปะหน้า</label>
             <textarea id="shipping-label-text" class="field mt-2 min-h-42 py-2" rows={7} value={text} maxlength={4000}
               disabled={generating} oninput={(event) => editedText = event.currentTarget.value}></textarea>
-            {#if editedText !== null}
-              <p class="mt-1 text-xs text-slate-600">กำลังใช้ข้อความที่จัดเอง การแก้ช่องรายสินค้าจะกลับไปใช้ข้อความจากรายการสินค้า</p>
-            {/if}
+            <p class="mt-1 text-xs text-slate-600">ใบปะหน้าจะใช้ข้อความในช่องนี้ตามที่จัดไว้</p>
             {#if editedText !== null || (legacyText !== null && legacyText !== suggestedText)}
               <button type="button" class="min-h-10 text-sm font-semibold text-primary-600 hover:underline" disabled={generating}
-                onclick={useItemText}>สร้างข้อความใหม่จากรายการสินค้า</button>
+                onclick={useItemText}>แทนด้วยข้อความจากรายการสินค้า</button>
             {/if}
           </div>
 
-          {#if needsPickup}
+          {#if failedJob?.issue && !failedJobDismissed}
+            {@const failedKey = failedJob.photoKey}
+            <div class="rounded-lg bg-amber-50 p-3 text-sm text-amber-950" role="status">
+              <p class="font-semibold">{labelJobStatus(failedJob)}</p>
+              <p>{failedJob.error}</p>
+              {#if failedKey && photoKeys.includes(failedKey)}
+                <button type="button" class="min-h-11 font-semibold underline underline-offset-2"
+                  onclick={() => changePhoto(failedKey, false)}>ปิดรูปนี้</button>
+              {/if}
+            </div>
+          {/if}
+          {#if missingPhotoKeys.length}
+            <div class="rounded-lg bg-amber-50 p-3 text-sm text-amber-950" role="status">
+              <p>รูปที่เคยเลือกไว้ใช้ไม่ได้กับรายการปัจจุบัน</p>
+              <button type="button" class="min-h-11 font-semibold underline underline-offset-2"
+                onclick={() => photoKeys = selectedPhotos.map(photo => photo.key)}>เอารูปที่ใช้ไม่ได้ออก</button>
+            </div>
+          {/if}
+
+          <section id="packing-layout-preview" bind:this={previewArea}
+            class="rounded-lg border border-slate-200 bg-slate-50 p-3 {previewOpen ? '' : 'hidden lg:block'}" aria-label="ตัวอย่างการจัดวาง">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 class="text-sm font-semibold">{checkedPreview?.signature === previewSignature ? 'ตัวอย่างจากใบต้นฉบับ' : 'ตัวอย่างการจัดวาง'}</h3>
+              {#if label.hasPdf && !liveDocument}
+                <button type="button" class="min-h-11 text-sm font-semibold text-primary-600 hover:underline"
+                  disabled={checkingPreview || !text.trim() || missingPhotoKeys.length > 0} onclick={showPreview}>
+                  {checkingPreview ? 'กำลังตรวจขนาด…' : 'ตรวจจากใบต้นฉบับ'}
+                </button>
+              {/if}
+            </div>
+            {#if checkedPreview?.signature === previewSignature}
+              <img src={checkedPreview.url} alt="ตัวอย่างใบปะหน้าตามข้อความและรูปที่เลือก" class="mx-auto max-h-96 object-contain" />
+            {:else}
+              <p class="my-2 text-xs text-slate-600">ระบบตรวจพื้นที่จริงจากใบ Shopee ก่อนสร้างรูปส่ง LINE</p>
+              <div class="grid max-h-64 items-end gap-2 overflow-auto rounded border border-slate-200 bg-white p-2
+                {selectedPhotos.length ? 'grid-cols-[16%_minmax(0,1fr)_16%]' : 'grid-cols-1'}">
+                {#if selectedPhotos.length}
+                  <div class="grid gap-2">
+                    {#each selectedPhotos as photo (photo.key)}
+                      <figure>
+                        <img src={photo.url} alt="" class="mx-auto aspect-square w-full max-w-12 object-contain" />
+                        <figcaption class="text-center text-[0.625rem] text-slate-700 [overflow-wrap:anywhere]">#{photo.index + 1} · {photo.variant}</figcaption>
+                      </figure>
+                    {/each}
+                  </div>
+                {/if}
+                <p class="text-center text-xs font-medium whitespace-pre-wrap text-slate-800 [overflow-wrap:anywhere]">{text}</p>
+              </div>
+            {/if}
+            {#if previewError?.signature === previewSignature}
+              <p class="mt-2 text-sm text-red-800" role="alert">{previewError.message}</p>
+            {/if}
+          </section>
+
+          {#if showPickup}
             <fieldset class="space-y-2 border-t border-slate-200 pt-3" disabled={generating || loadingTimes}>
               <legend class="font-semibold">นัดรับสินค้า</legend>
               {#if loadingTimes}<p class="text-sm text-slate-700" role="status">กำลังโหลดช่วงเวลาจาก {marketplace}…</p>{/if}
               {#if timeError}<p class="text-sm text-red-800" role="alert">{timeError}</p>{/if}
-              {#if options.length}
-                <label class="grid gap-1 text-sm font-medium">
-                  วันเข้ารับสินค้า
-                  <select class="field" bind:value={date} onchange={() => time = ''}>
+              {#if pickupChecked && label.arranged}
+                <p class="text-sm text-slate-700" role="status">Shopee ยืนยันนัดรับแล้ว หากต้องเปลี่ยนวันหรือเวลา ให้เปิดออเดอร์ใน Seller Centre</p>
+              {/if}
+              {#if needsPickup}
+                <div class="grid gap-1 text-sm font-medium">
+                  <label for="shopee-pickup-date">วันเข้ารับสินค้า</label>
+                  <select id="shopee-pickup-date" class="field" bind:value={date} disabled={!options.length} onchange={() => time = ''}>
                     <option value="">เลือกวัน</option>
                     {#each options as option (option.date)}<option value={option.date}>{option.date}</option>{/each}
                   </select>
-                </label>
-                <label class="grid gap-1 text-sm font-medium">
-                  ช่วงเวลา
-                  <select class="field" bind:value={time} disabled={!date}>
+                </div>
+                <div class="grid gap-1 text-sm font-medium">
+                  <label for="shopee-pickup-time">ช่วงเวลา</label>
+                  <select id="shopee-pickup-time" class="field" bind:value={time} disabled={!date || !times.length}>
                     <option value="">เลือกช่วงเวลา</option>
                     {#each times as value (value)}<option {value}>{value}</option>{/each}
                   </select>
-                </label>
+                </div>
               {/if}
               <button type="button" class="min-h-10 text-sm font-semibold text-primary-600 hover:underline" onclick={loadTimes}>โหลดช่วงเวลาล่าสุด</button>
             </fieldset>
           {/if}
 
+          {#if liveDocument}
+            <p class="text-xs text-slate-600">
+              ระบบจะดึงใบ Express จาก Shopee ทุกครั้งที่สร้างใหม่
+              <a href="https://seller.shopee.co.th/portal/sale/order?type=toship&source=all" target="_blank" rel="noreferrer"
+                class="inline-flex min-h-11 items-center font-semibold text-primary-600 underline underline-offset-2">เปิด Shopee Seller Centre</a>
+            </p>
+          {/if}
+
           {#if imageUrl}
             <figure class="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2">
-              <figcaption class="pb-2 text-sm font-semibold">ตัวอย่างก่อนพิมพ์</figcaption>
+              <figcaption class="pb-2 text-sm font-semibold">{liveDocument ? 'ใบที่สร้างครั้งล่าสุด' : 'ตัวอย่างก่อนพิมพ์'}</figcaption>
               <a href={imageUrl} target="_blank" rel="noreferrer" aria-label="เปิดภาพใบปะหน้าขนาดจริง">
                 <img src={imageUrl} alt="ตัวอย่างใบปะหน้าพัสดุ" class="mx-auto max-h-96 object-contain" />
               </a>
@@ -424,6 +575,8 @@
         </div>
       </div>
       <footer class="grid shrink-0 grid-cols-2 gap-2 border-t border-slate-200 bg-white px-4 py-3 sm:flex sm:flex-wrap sm:justify-end sm:px-6">
+        <button type="button" class="action col-span-2 lg:hidden" aria-controls="packing-layout-preview" aria-expanded={previewOpen}
+          disabled={checkingPreview} onclick={showPreview}>ดูตัวอย่าง</button>
         {#if imageUrl}
           {#if preparingShare || shareableImage?.url === imageUrl}
             <button type="button" class="action" disabled={preparingShare || sharingImage}
@@ -436,6 +589,9 @@
         <button class="action col-span-2 bg-primary-500 text-white hover:bg-primary-600" disabled={!canGenerate || generating || checkingLabel || loadingTimes}>
           {generating ? 'กำลังเพิ่มเข้าคิว…'
             : jobActive ? 'อยู่ในคิวทำใบปะหน้าแล้ว'
+            : failedJob?.issue === 'packing-photo' && !failedJobDismissed ? 'ลองสร้างใบปะหน้าอีกครั้ง'
+            : liveDocument && label.arranged ? 'ดึงใบล่าสุดจาก Shopee'
+            : liveDocument ? presentation?.arrangeActionLabel
             : label.hasPdf ? 'สร้างรูปใหม่พร้อมส่งไลน์'
             : label.arranged ? `รับใบจาก ${marketplace} และสร้างรูป`
             : presentation?.arrangeActionLabel}

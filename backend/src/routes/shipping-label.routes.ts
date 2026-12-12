@@ -8,6 +8,7 @@ import type { ManageShippingLabelsUseCase } from '../usecases/manage-shipping-la
 import { activeLabelJob, labelJobSummary, type ShippingLabelQueue } from '../infrastructure/shipping-label/shipping-label-queue.js'
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const packingPhotoKey = /^[0-9a-f]{64}$/
 
 function isText(value: unknown, length: number): value is string {
   return typeof value === 'string' && value.length <= length
@@ -19,12 +20,16 @@ function draftFrom(value: unknown): ShippingLabelDraft {
       body.lines.length === 0 || body.lines.length > 100 || body.lines.some(line =>
         !line || !isText(line.name, 200) || !line.name.trim() || !isText(line.options, 300)) ||
       (body.textMode !== undefined && body.textMode !== 'automatic' && body.textMode !== 'manual') ||
+      (body.photoKeys !== undefined && (!Array.isArray(body.photoKeys) || body.photoKeys.length > body.lines.length ||
+        body.photoKeys.some(key => typeof key !== 'string' || !packingPhotoKey.test(key)) ||
+        new Set(body.photoKeys).size !== body.photoKeys.length)) ||
       (body.pickup !== undefined && (!body.pickup || !isText(body.pickup.date, 100) || !isText(body.pickup.time, 100)))) {
     throw new ShippingLabelError('กรุณากรอกชื่อสินค้าและตรวจข้อความบนใบปะหน้า', 400)
   }
   return {
-    text: body.text.trim(), lines: body.lines.map(line => ({ name: line.name.trim(), options: line.options.trim() })),
+    text: body.text.replace(/\r\n/g, '\n'), lines: body.lines.map(line => ({ name: line.name.trim(), options: line.options.trim() })),
     textMode: body.textMode,
+    photoKeys: body.photoKeys,
     pickup: body.pickup ? { date: body.pickup.date, time: body.pickup.time } : undefined,
   }
 }
@@ -45,7 +50,7 @@ export function createShippingLabelJobRoutes(queue: ShippingLabelQueue, accountN
     })
     .get((req, res) => {
       const job = queue.get(req.params.accountId, req.params.orderId)
-      if (!job) throw new ShippingLabelError('ไม่พบงานใบปะหน้า', 404)
+      if (!job || job.resolvedAt) throw new ShippingLabelError('ไม่พบงานใบปะหน้า', 404)
       res.json({ ...labelJobSummary(job), draft: job.command.kind === 'generate' ? job.command.draft : undefined })
     })
     .post((req, res) => {
@@ -54,13 +59,18 @@ export function createShippingLabelJobRoutes(queue: ShippingLabelQueue, accountN
       if (!name) throw new ShippingLabelError('บัญชีนี้ยังไม่รองรับใบปะหน้า', 404)
       const { requestId, kind, intent } = req.body ?? {}
       if (typeof requestId !== 'string' || !uuid.test(requestId)) throw new ShippingLabelError('รหัสคำขอไม่ถูกต้อง', 400)
+      if (kind === 'resolve') {
+        queue.resolveFailed(accountId, orderId, requestId)
+        res.json({ ok: true })
+        return
+      }
       const previous = queue.get(accountId, orderId)
       if (previous && (activeLabelJob(previous) || previous.id === requestId)) {
         res.status(202).json(labelJobSummary(previous))
         return
       }
       if (kind === 'retry-line') {
-        if (!previous?.imageVersion || previous.state !== 'failed' || req.body.imageVersion !== previous.imageVersion) {
+        if (!previous?.imageVersion || previous.resolvedAt || previous.state !== 'failed' || req.body.imageVersion !== previous.imageVersion) {
           throw new ShippingLabelError('งานส่ง LINE ฉบับนี้เปลี่ยนแล้ว กรุณาโหลดคิวล่าสุด', 409)
         }
         res.status(202).json(queue.enqueue({ id: requestId, accountId, accountName: name, orderId,
@@ -79,7 +89,7 @@ export function createShippingLabelJobRoutes(queue: ShippingLabelQueue, accountN
 
 function shippingLabelRouteError(error: unknown, _req: Request, res: Response, next: (error?: unknown) => void) {
   if (res.headersSent) return next(error)
-  if (error instanceof ShippingLabelError) return res.status(error.status).json({ error: error.message })
+  if (error instanceof ShippingLabelError) return res.status(error.status).json({ error: error.message, ...(error.issue && { issue: error.issue }) })
   console.error('Shipping label request failed:', error instanceof Error ? error.name : 'Unknown error')
   return res.status(502).json({ error: 'ทำใบปะหน้าไม่สำเร็จ กรุณาตรวจสถานะที่แพลตฟอร์มต้นทางก่อนลองอีกครั้ง' })
 }
@@ -106,6 +116,9 @@ export function createShippingLabelRoutes(labels: ManageShippingLabelsUseCase, l
 
   order.get('/', (req, res) => { res.json(labels.get(...ids(req))) })
   order.get('/pickup-options', async (req, res) => { res.json(await labels.pickupOptions(...ids(req))) })
+  order.post('/preview', async (req, res) => {
+    res.type('image/png').send(await labels.preview(...ids(req), draftFrom(req.body)))
+  })
   order.post('/generate', async (req, res) => {
     const intent = req.body?.intent
     if (intent !== 'arrange' && intent !== 'read-label') throw new ShippingLabelError('กรุณาระบุขั้นตอนสำหรับใบปะหน้า', 400)

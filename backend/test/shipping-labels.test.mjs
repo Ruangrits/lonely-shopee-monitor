@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
+import { ShippingLabelError } from '../dist/domain/shipping-label.js'
 import { ShippingLabelStore } from '../dist/infrastructure/shipping-label/shipping-label.store.js'
 import { ManageShippingLabelsUseCase } from '../dist/usecases/manage-shipping-labels.usecase.js'
 import { ShopeeShippingLabelGateway } from '../dist/platforms/shopee/shopee-shipping-label.gateway.js'
@@ -97,6 +98,7 @@ function setup(t, { arranged = false, carrier = 'spx', multiplePackages = false 
   const labels = {
     blockReason: shipping => shopee.blockReason(shipping),
     presentation: shipping => shopee.presentation(shipping),
+    packingPhotoUrl: item => shopee.packingPhotoUrl(item),
     async getDocument(_orderId, shipping, pickup, beforeConfirm) {
       if (shipping.arranged) {
         calls.download++
@@ -235,6 +237,40 @@ test('PDF stays available when the packing text overflows the real label', async
   assert.equal(calls.download, 0)
 })
 
+test('confirmed Shopee photos and free-form notes survive a failed job and reprint without arranging again', async t => {
+  const { store, account, order, renderer, calls } = setup(t)
+  order.items[0].imageUrl = 'https://cf.shopee.co.th/file/demo-blue-variant'
+  const state = { variantChanges: [] }
+  const sent = []
+  const service = new ManageShippingLabelsUseCase(new Map([[accountId, account]]), store,
+    { sendingEnabled: true, sendImage: async (...args) => { sent.push(args) } }, { get: () => state })
+  const [photo] = service.get(accountId, orderId).photos
+  const draft = { ...input, text: 'แพ็กแยก 2 ถุง\nฝากแจ้งหน้าร้าน', textMode: 'manual', photoKeys: [photo.key] }
+  const render = renderer.render
+  renderer.render = async (_pdf, _id, _carrier, text, _date, photos) => {
+    assert.equal(text, draft.text)
+    assert.deepEqual(photos, [photo])
+    throw new ShippingLabelError('ดาวน์โหลดรูปไม่ได้', 422, 'packing-photo', photo.key)
+  }
+  await assert.rejects(service.generate(accountId, orderId, draft, 'arrange'), { issue: 'packing-photo', photoKey: photo.key })
+  assert.deepEqual(sent, [])
+  assert.equal(store.hasPdf(accountId, orderId), true)
+  assert.deepEqual(store.get(accountId, orderId).photoKeys, draft.photoKeys)
+  renderer.render = render
+  assert.deepEqual(await service.preview(accountId, orderId, draft), image)
+  assert.deepEqual(sent, [])
+  const record = await service.generate(accountId, orderId, draft, 'read-label')
+  assert.deepEqual(record.photoKeys, draft.photoKeys)
+  assert.equal(record.text, draft.text)
+  assert.equal(sent.length, 1)
+  state.variantChanges = [{ productName: 'สินค้า', originalVariant: 'สีฟ้า', replacementVariant: 'สีเขียว', occurrence: 0 }]
+  assert.deepEqual(service.get(accountId, orderId).photos, [])
+  await assert.rejects(service.generate(accountId, orderId, draft, 'read-label'), { issue: 'packing-photo' })
+  assert.equal(store.get(accountId, orderId).imageVersion, record.imageVersion)
+  await service.generate(accountId, orderId, { ...draft, photoKeys: [] }, 'read-label')
+  assert.deepEqual([calls.arrange, calls.download, sent.length], [1, 0, 2])
+})
+
 test('multiple packages are routed to Seller Centre', async t => {
   const { calls, service } = setup(t, { multiplePackages: true })
   await assert.rejects(service().generate(accountId, orderId, input, 'arrange'), /หลายพัสดุ/)
@@ -250,4 +286,25 @@ test('an Express pickup passes the selected date and time, and remembers only th
   assert.deepEqual(label.get(accountId, orderId).rememberedNames, { 123: 'ชื่อที่จำ' })
   await label.generate(accountId, orderId, { ...input, pickup }, 'arrange')
   assert.deepEqual(calls.pickup, pickup)
+})
+
+test('an old Express PDF cannot stand in for a new pickup or skip downloading the live label', async t => {
+  const { store, order, calls, renderer, labels, service } = setup(t, { carrier: 'express', arranged: true })
+  const draft = { ...input, pickup: { date: '08-12-2026 อังคาร', time: '14:30 - 17:30' } }
+  const refreshed = Buffer.from('%PDF-current-pickup')
+  await service().generate(accountId, orderId, draft, 'read-label')
+  order.shipping.arranged = false
+  assert.equal(service().get(accountId, orderId).arranged, false)
+  await assert.rejects(service().generate(accountId, orderId, draft, 'read-label'), /ยังไม่ดำเนินการ/)
+  const getDocument = labels.getDocument
+  labels.getDocument = async (...args) => { await getDocument(...args); return [refreshed] }
+  renderer.render = async pdf => {
+    assert.deepEqual(pdf, refreshed)
+    return { image, widthMm: 210, heightMm: 297 }
+  }
+  await service().generate(accountId, orderId, draft, 'arrange')
+  assert.equal(calls.arrange, 1)
+  assert.deepEqual(calls.pickup, draft.pickup)
+  await service().generate(accountId, orderId, { ...draft, pickup: undefined }, 'read-label')
+  assert.deepEqual([calls.arrange, calls.download], [1, 2])
 })

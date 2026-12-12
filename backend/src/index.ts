@@ -124,7 +124,7 @@ function getShippingLabels(): ShippingLabels {
     const store = new ShippingLabelStore(shippingLabelDir, packingProductNamesDir)
     const transferred = store.copyFrom(legacyShippingLabelDir, [...shippingAccounts.keys()])
     if (transferred) console.log(`Imported ${transferred} shipping labels into the configured storage`)
-    const labels = new ManageShippingLabelsUseCase(shippingAccounts, store, line)
+    const labels = new ManageShippingLabelsUseCase(shippingAccounts, store, line, orderStateStore)
     shippingLabels = { store, labels, routes: createShippingLabelRoutes(labels, line, labelQueue) }
   }
   shippingLabels.store.assertAvailable()
@@ -151,10 +151,15 @@ const labelQueue: ShippingLabelQueue = new ShippingLabelQueue(path.join(dataDir,
   if (command.kind === 'retry-line') return labelJobResult(await labels.retryLine(accountId, orderId, command.imageVersion))
   const account = shippingAccounts.get(accountId)
   if (!account) throw new ShippingLabelError('ไม่พบบัญชีร้านค้านี้', 404)
-  if (!store.hasPdf(accountId, orderId) && !(await account.checkAuth()).loggedIn) {
+  const currentOrder = account.latest.getLatest().toShipOrders.find(order => order.orderId === orderId)
+  const express = account.platform === Platform.Shopee &&
+    (currentOrder?.shipping?.carrier === 'express' || store.get(accountId, orderId)?.order.shipping?.carrier === 'express')
+  if ((!store.hasPdf(accountId, orderId) || express) && !(await account.checkAuth()).loggedIn) {
     throw new ShippingLabelError('กรุณาเชื่อมบัญชี Shopee ก่อนลองทำใบปะหน้าอีกครั้ง', 503)
   }
-  return labelJobResult(await labels.generate(accountId, orderId, command.draft, command.intent, job.id))
+  const record = await labels.generate(accountId, orderId, command.draft, command.intent, job.id)
+  if (express) void managePolling.refresh()
+  return labelJobResult(record)
 }, (job: ShippingLabelJob) => {
   const { store } = getShippingLabels()
   const record = store.get(job.accountId, job.orderId)

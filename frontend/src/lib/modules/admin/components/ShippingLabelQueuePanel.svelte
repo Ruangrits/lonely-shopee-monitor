@@ -1,12 +1,13 @@
 <script lang="ts">
   import { labelJobStatus, shippingLabelService, type LabelJob } from '../shipping-label.service'
 
-  let { jobs, error, busyId, onEdit, onRetry }: {
+  let { jobs, error, busyId, onEdit, onRetry, onResolve }: {
     jobs: LabelJob[]
     error: string
     busyId?: string
     onEdit: (job: LabelJob) => void
     onRetry: (job: LabelJob) => void
+    onResolve: (job: LabelJob) => void
   } = $props()
 
   const active = $derived(jobs.filter(job => job.state === 'queued' || job.state === 'running').length)
@@ -47,6 +48,10 @@
                   {:else}
                     <button type="button" class="min-h-9 underline underline-offset-2 disabled:opacity-60" disabled={busyId === job.id} onclick={() => onEdit(job)}>เปิดฟอร์มเพื่อลองใหม่</button>
                   {/if}
+                {/if}
+                {#if job.state === 'failed'}
+                  <button type="button" class="min-h-9 text-slate-700 underline underline-offset-2 disabled:opacity-60"
+                    disabled={!!busyId} onclick={() => onResolve(job)}>ทำเสร็จแล้ว ปิดคิว</button>
                 {/if}
               </div>
             </li>

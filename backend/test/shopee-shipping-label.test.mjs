@@ -199,6 +199,7 @@ test('Shopee adapter keeps pickup options current and never confirms print-only 
   t.after(() => browser.close())
   const context = await browser.newContext()
   let confirmed = 0
+  let printBeforePickup = 0
   await context.route('https://seller.shopee.co.th/**', async route => {
     const url = new URL(route.request().url())
     if (url.pathname === '/mock-confirm') {
@@ -206,15 +207,16 @@ test('Shopee adapter keeps pickup options current and never confirms print-only 
       return route.fulfill({ status: 204 })
     }
     if (url.pathname === '/awbprint') {
+      if (!confirmed) printBeforePickup++
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<h1>พิมพ์เอกสาร</h1><p>' + orderId + '</p>' })
     }
     const arranged = confirmed > 0
     const actions = arranged
-      ? print
-      : '<button id="pickup-action" onclick="document.getElementById(\'shipment\').showModal()">นัดรับสินค้า</button>'
+      ? `<span>รับพัสดุในวันที่24/11/2026</span>${print}`
+      : print + '<button id="pickup-action" onclick="document.getElementById(\'shipment\').showModal()">นัดรับสินค้า</button>'
     return route.fulfill({
       contentType: 'text/html; charset=utf-8',
-      body: `${searchControls}<article hidden id="result"><span>หมายเลขคำสั่งซื้อ ${orderId}</span>${actions}</article>${arranged ? '' : form}`,
+      body: `${searchControls}<article hidden id="result"><span>หมายเลขคำสั่งซื้อ ${orderId}</span>${actions}</article>${arranged ? '' : form.replace("byId('shipment').close()", '')}`,
     })
   })
   const anchor = await context.newPage()
@@ -228,14 +230,20 @@ test('Shopee adapter keeps pickup options current and never confirms print-only 
     assert.fail('Expired time must not pass the confirmation boundary')
   }), /เลือกใหม่/)
   assert.equal(confirmed, 0)
+  assert.equal(printBeforePickup, 0)
   assert.equal(confirmed, 0)
   let persisted = false
-  await gateway.getDocument(orderId, shipping, { date: tomorrow, time: laterTime }, () => { persisted = true })
+  const bookedDates = []
+  await gateway.getDocument(orderId, shipping, { date: tomorrow, time: laterTime },
+    () => { persisted = true }, date => bookedDates.push(date))
   assert.equal(persisted, true)
   assert.equal(confirmed, 1)
-  const files = await gateway.getDocument(orderId, { ...shipping, arranged: true }, undefined, () => assert.fail('Print-only requests must not confirm'))
+  const files = await gateway.getDocument(orderId, { ...shipping, arranged: true }, undefined,
+    () => assert.fail('Print-only requests must not confirm'), date => bookedDates.push(date))
+  assert.deepEqual(bookedDates, ['24-11-2026', '24-11-2026'])
   assert.ok(files.some(file => file.subarray(0, 5).toString() === '%PDF-'))
   assert.equal(confirmed, 1)
+  assert.equal(printBeforePickup, 0)
 })
 
 test('Shopee reads the next page before treating a larger order queue as complete', async t => {

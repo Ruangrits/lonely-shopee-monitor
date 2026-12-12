@@ -1,13 +1,15 @@
 import type { Locator, Page, Response } from 'playwright'
-import type { OrderShipping } from '../../domain/entities.js'
+import type { OrderItem, OrderShipping } from '../../domain/entities.js'
 import { ShippingLabelError, type PickupOption, type PickupSelection, type ShippingLabelGateway } from '../../domain/shipping-label.js'
 import type { ShopeeAuthGateway } from './shopee-auth.gateway.js'
+import { isShopeePackingPhoto } from './shopee-packing-photo.js'
 
 const sellerCentre = 'https://seller.shopee.co.th'
 const printLabel = 'พิมพ์ใบปะหน้าพัสดุ'
 const carrierNames = new Map([['spx', 'SPX Express'], ['flash', 'Flash Express'], ['express', 'Express Delivery']])
 const confirm = 'ยืนยัน'
 const datePattern = /^\d{2}[-/]\d{2}[-/]\d{4}(?:\s+\S+)?$/u
+const bookedPickupPattern = /^รับพัสดุในวันที่\s*(\d{2}[-/]\d{2}[-/]\d{4})$/u
 const timePattern = /^\d{2}:\d{2}\s*[-–]\s*\d{2}:\d{2}$/u
 const controlTimeout = 7000
 const labelPreparationTimeout = 30000
@@ -43,7 +45,7 @@ async function browserStep<T>(message: string, run: () => Promise<T>): Promise<T
   }
 }
 
-async function orderAction(page: Page, orderId: string, ...labels: string[]): Promise<{ action: Locator; label: string }> {
+async function orderAction(page: Page, orderId: string, ...labels: string[]): Promise<{ action: Locator; label: string; card: Locator }> {
   const match = page.getByText(orderPattern(orderId)).filter({ visible: true })
   const otherOrder = new RegExp(`หมายเลขคำสั่งซื้อ\\s*[:#]?\\s*(?!${orderId}\\b)[a-z0-9]{10,25}\\b`, 'i')
   const choices = labels.map(label => {
@@ -60,7 +62,7 @@ async function orderAction(page: Page, orderId: string, ...labels: string[]): Pr
     if (await card.count() !== 1) throw new ShippingLabelError('พบหลายการ์ดที่ตรงกับออเดอร์ใน Shopee')
     const action = await exactAction(card, label)
     if (await action.count() !== 1) throw new ShippingLabelError('ปุ่มของออเดอร์นี้ใน Shopee ไม่ชัดเจน')
-    return { action, label }
+    return { action, label, card }
   }
   throw new OrderActionUnavailable('ปุ่มของออเดอร์นี้ใน Shopee เปลี่ยนระหว่างค้นหา กรุณาลองใหม่')
 }
@@ -90,6 +92,10 @@ async function selectOption(page: Page, form: Locator, value: string, pattern: R
 export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
   constructor(private auth: ShopeeAuthGateway) {}
 
+  packingPhotoUrl(item: OrderItem) {
+    return isShopeePackingPhoto(item.imageUrl) ? item.imageUrl : undefined
+  }
+
   presentation(shipping: OrderShipping) {
     const express = shipping.carrier === 'express'
     return {
@@ -112,8 +118,11 @@ export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
     return { arranged: false, options: await this.readPickupOptions(orderId) }
   }
 
-  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void) {
-    return shipping.arranged ? this.download(orderId) : this.arrange(orderId, shipping, pickup, beforeConfirm)
+  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined,
+    beforeConfirm: () => void, onPickupDate?: (date: string) => void) {
+    return shipping.arranged
+      ? this.withPage(page => this.printExistingOrder(page, orderId, shipping.carrier === 'express', onPickupDate))
+      : this.arrange(orderId, shipping, pickup, beforeConfirm, onPickupDate)
   }
 
   private async readPickupOptions(orderId: string): Promise<PickupOption[]> {
@@ -140,30 +149,33 @@ export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
     })
   }
 
-  private async download(orderId: string) {
-    return this.withPage(page => this.printExistingOrder(page, orderId))
-  }
-
   private async arrange(
     orderId: string,
     shipping: OrderShipping,
     selection: PickupSelection | undefined,
     beforeConfirm: () => void,
+    onPickupDate?: (date: string) => void,
   ) {
     return this.withPage(async page => {
       await this.findOrder(page, orderId)
-      const arrangeLabel = shipping.carrier === 'express' ? 'นัดรับสินค้า' : 'จัดส่งสินค้า'
-      const { action, label } = await orderAction(page, orderId, printLabel, arrangeLabel)
+      const express = shipping.carrier === 'express'
+      const { action, label } = express
+        ? await orderAction(page, orderId, 'นัดรับสินค้า')
+        : await orderAction(page, orderId, printLabel, 'จัดส่งสินค้า')
       if (label === printLabel) return this.print(page, action, orderId)
       let form: Locator
       let pickupAction: Locator | undefined
-      if (shipping.carrier === 'express') {
+      if (express) {
         if (!selection) throw new ShippingLabelError('เลือกวันและช่วงเวลานัดรับก่อนยืนยัน', 400)
         pickupAction = action
         await pickupAction.click({ timeout: controlTimeout })
         form = await this.pickupForm(page)
         await selectOption(page, form, selection.date, datePattern)
         await selectOption(page, form, selection.time, timePattern)
+        if (await form.getByText(selection.date, { exact: true }).filter({ visible: true }).count() !== 1 ||
+            await form.getByText(selection.time, { exact: true }).filter({ visible: true }).count() !== 1) {
+          throw new ShippingLabelError('Shopee ยังไม่แสดงวันและช่วงเวลาที่เลือก กรุณาตรวจนัดรับก่อนยืนยัน')
+        }
       } else {
         await action.click({ timeout: controlTimeout })
         const dropOff = page.getByText('ฉันจะจัดส่งเอง', { exact: true })
@@ -184,11 +196,16 @@ export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
       }
       beforeConfirm()
       await confirmation.click({ timeout: controlTimeout })
-      await browserStep('ยังไม่เห็นผลการยืนยันจัดส่งจาก Shopee กรุณาตรวจสถานะก่อนลองใหม่', async () => {
-        await form.waitFor({ state: 'hidden', timeout: 12000 })
-        await pickupAction?.waitFor({ state: 'hidden', timeout: 12000 })
-      })
-      if (shipping.carrier !== 'express') {
+      try {
+        await browserStep('ยังไม่เห็นผลการยืนยันจัดส่งจาก Shopee กรุณาตรวจสถานะก่อนลองใหม่', async () => {
+          await form.waitFor({ state: 'hidden', timeout: 12000 })
+          await pickupAction?.waitFor({ state: 'hidden', timeout: 12000 })
+        })
+      } catch (error) {
+        if (!express) throw error
+        // Express can be confirmed even while its dialog stays open. The next search is print-only.
+      }
+      if (!express) {
         try {
           const detail = page.getByText('Drop-off Detail', { exact: true }).filter({ visible: true })
           const scope = containingAction(detail, printLabel)
@@ -202,14 +219,27 @@ export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
           // The shipment was confirmed. Recover only by searching for its print action.
         }
       }
-      return this.printExistingOrder(page, orderId)
+      return this.printExistingOrder(page, orderId, express, onPickupDate)
     })
   }
 
-  private async printExistingOrder(page: Page, orderId: string) {
+  private async printExistingOrder(page: Page, orderId: string, express = false, onPickupDate?: (date: string) => void) {
     const findPrintAction = async () => {
       await this.findOrder(page, orderId)
-      return (await orderAction(page, orderId, printLabel)).action
+      const result = await orderAction(page, orderId, ...(express ? ['นัดรับสินค้า', printLabel] : [printLabel]))
+      if (result.label !== printLabel) {
+        throw new OrderActionUnavailable('Shopee ยังแสดงปุ่มนัดรับสินค้า กรุณาตรวจหรือเลือกเวลานัดรับล่าสุดก่อนดึงใบ')
+      }
+      if (express && onPickupDate) {
+        const label = result.card.getByText(bookedPickupPattern).filter({ visible: true })
+        await label.waitFor({ timeout: controlTimeout }).catch(() => {
+          throw new OrderActionUnavailable('Shopee ยังไม่แสดงวันนัดรับล่าสุดบนออเดอร์ กรุณาตรวจใน Seller Centre')
+        })
+        const date = (await label.innerText()).trim().match(bookedPickupPattern)?.[1]
+        if (!date) throw new OrderActionUnavailable('อ่านวันนัดรับล่าสุดจาก Shopee ไม่ได้')
+        onPickupDate(date.replaceAll('/', '-'))
+      }
+      return result.action
     }
     const action = await findPrintAction().catch(error => {
       if (!(error instanceof OrderActionUnavailable || error instanceof OrderNotFound)) throw error
@@ -312,8 +342,11 @@ export class ShopeeShippingLabelGateway implements ShippingLabelGateway {
           reader.readAsDataURL(pdf)
         })
       }, pdfFrameSelector).catch(() => null)
-      if (typeof embedded === 'string') return [Buffer.from(embedded.split(',')[1] ?? '', 'base64')]
       const documents = (await Promise.all(pdfs)).filter((item): item is Buffer => !!item)
+      if (typeof embedded === 'string') {
+        const document = Buffer.from(embedded.split(',')[1] ?? '', 'base64')
+        if (!documents.some(candidate => candidate.equals(document))) documents.unshift(document)
+      }
       if (documents.length) return documents
       // Some print jobs expose HTML instead of a downloadable PDF.
       try {

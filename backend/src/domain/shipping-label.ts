@@ -1,4 +1,4 @@
-import type { Order, OrderShipping } from './entities.js'
+import type { Order, OrderItem, OrderShipping } from './entities.js'
 
 export const lineImageLifetimeSeconds = 24 * 60 * 60
 
@@ -22,7 +22,18 @@ export interface ShippingLabelDraft {
   text: string
   textMode?: 'automatic' | 'manual'
   pickup?: PickupSelection
+  photoKeys?: string[]
 }
+
+export interface PackingPhoto {
+  key: string
+  index: number
+  url: string
+  productName: string
+  variant: string
+}
+
+export type ShippingLabelIssue = 'packing-fit' | 'packing-photo'
 
 export type ShippingLabelIntent = 'arrange' | 'read-label'
 
@@ -31,6 +42,7 @@ export interface ShippingLabelRecord extends ShippingLabelDraft {
   order: Order
   firstCreatedAt?: string
   confirmationPending?: boolean
+  livePickupVerified?: true
   imageVersion?: string
   widthMm?: number
   heightMm?: number
@@ -48,7 +60,9 @@ export interface ShippingLabelDocument {
   rememberedNames: Record<string, string>
   record?: ShippingLabelRecord
   hasPdf: boolean
+  liveDocument?: boolean
   presentation: ShippingLabelPresentation
+  photos?: PackingPhoto[]
 }
 
 export interface ShippingLabelPresentation {
@@ -60,10 +74,12 @@ export interface ShippingLabelPresentation {
 
 export interface ShippingLabelGateway {
   presentation(shipping: OrderShipping): ShippingLabelPresentation
+  packingPhotoUrl?(item: OrderItem): string | undefined
   blockReason(shipping: OrderShipping): string | undefined
   pickupOptions(orderId: string, shipping: OrderShipping): Promise<{ arranged: boolean; options: PickupOption[] }>
   // Call beforeConfirm immediately before any marketplace request that confirms shipment.
-  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined, beforeConfirm: () => void): Promise<Buffer[]>
+  getDocument(orderId: string, shipping: OrderShipping, pickup: PickupSelection | undefined,
+    beforeConfirm: () => void, onPickupDate?: (date: string) => void): Promise<Buffer[]>
 }
 
 export interface ShippingLabelLinePort {
@@ -74,8 +90,8 @@ export interface ShippingLabelLinePort {
 
 export interface ShippingLabelRendererPort {
   preflight(text: string, carrier: OrderShipping['carrier']): void
-  checkDocument(pdf: Buffer, orderId: string): Promise<unknown>
-  render(pdf: Buffer, orderId: string, carrier: OrderShipping['carrier'], text: string, renderedAt: string): Promise<{
+  checkDocument(pdf: Buffer, orderId: string, pickup?: { date?: string }): Promise<unknown>
+  render(pdf: Buffer, orderId: string, carrier: OrderShipping['carrier'], text: string, renderedAt: string, photos?: PackingPhoto[]): Promise<{
     image: Buffer; widthMm: number; heightMm: number
   }>
 }
@@ -97,7 +113,7 @@ export interface ShippingLabelStorePort {
 }
 
 export class ShippingLabelError extends Error {
-  constructor(message: string, readonly status = 409) {
+  constructor(message: string, readonly status = 409, readonly issue?: ShippingLabelIssue, readonly photoKey?: string) {
     super(message)
   }
 }

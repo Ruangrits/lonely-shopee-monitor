@@ -32,7 +32,8 @@ async function waitFor(check) {
 test('accepts work without waiting, dedupes an order and runs distinct shops in parallel', async t => {
   const started = []
   const gates = new Map()
-  const queue = new ShippingLabelQueue(jobFile(t), async job => {
+  const filename = jobFile(t)
+  const queue = new ShippingLabelQueue(filename, async job => {
     started.push(job.orderId)
     await new Promise(resolve => gates.set(job.orderId, resolve))
     if (job.orderId === 'A1') throw new ShippingLabelError('ข้อความเกินใบปะหน้า', 422)
@@ -71,6 +72,18 @@ test('accepts work without waiting, dedupes an order and runs distinct shops in 
   await waitFor(() => queue.list().filter(job => job.state === 'completed').length === 2)
   assert.equal((await enqueue('one', 'A1', first.id)).state, 'failed')
   assert.equal(started.filter(id => id === 'A1').length, 1)
+  const resolve = requestId => fetch(url + '/one/A1', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'resolve', requestId }),
+  })
+  assert.equal((await resolve(randomUUID())).status, 409)
+  assert.equal((await resolve(first.id)).status, 200)
+  assert.equal((await resolve(first.id)).status, 200)
+  assert.equal(queue.list().some(job => job.id === first.id), false)
+  assert.equal((await fetch(url + '/one/A1')).status, 404)
+  const reopened = new ShippingLabelQueue(filename, async () => assert.fail('Resolved jobs must never be retried'), () => undefined)
+  assert.equal(reopened.list().some(job => job.id === first.id), false)
+  assert.equal(reopened.get('one', 'A1').error, 'ข้อความเกินใบปะหน้า')
 })
 
 test('restores queued jobs and reconciles work interrupted by a restart without running it again', async t => {

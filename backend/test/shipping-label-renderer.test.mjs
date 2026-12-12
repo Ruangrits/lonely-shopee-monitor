@@ -5,11 +5,12 @@ import { ShopeeShippingLabelRenderer } from '../dist/platforms/shopee/shopee-shi
 
 const orderId = '261100TEST01'
 
-function labelPdf() {
+function labelPdf(pickupDate = '') {
   const content = `q
 15 75 565 335 re W n
 15 75 565 335 re S
 BT /F1 12 Tf 30 380 Td (${orderId}) Tj ET
+${pickupDate ? `BT /F1 11 Tf 200 370 Td (PICKUP DATE) Tj 95 0 Td (${pickupDate}) Tj ET` : ''}
 Q
 `
   const objects = [
@@ -73,4 +74,43 @@ test('standard labels change ink color at midnight in Bangkok', async () => {
       && data[index + 1] === expected[1] && data[index + 2] === expected[2]),
     `Expected ${carrier} ink color ${expected.join(',')} at ${date}`)
   }
+})
+
+test('Express validates the pickup date on the original PDF', async () => {
+  const renderer = new ShopeeShippingLabelRenderer()
+  await assert.rejects(renderer.checkDocument(labelPdf('-'), orderId, {}), /วันนัดรับ/)
+  await assert.rejects(renderer.checkDocument(labelPdf(), orderId, { date: '09-12-2026' }), /วันนัดรับ/)
+  await assert.rejects(renderer.checkDocument(labelPdf('08-12-2026'), orderId, { date: '09-12-2026 พุธ' }), /วันนัดรับ/)
+  await renderer.checkDocument(labelPdf('-'), orderId, { date: '09-12-2026' })
+  await renderer.checkDocument(labelPdf('09-12-2026'), orderId, { date: '09-12-2026 พุธ' })
+})
+
+test('free-form notes stay centered beside the photo and oversized layouts fail before loading photos', async () => {
+  const swatch = createCanvas(32, 32)
+  swatch.getContext('2d').fillStyle = '#00ef00'
+  swatch.getContext('2d').fillRect(0, 0, 32, 32)
+  let fetched = 0
+  const renderer = new ShopeeShippingLabelRenderer(async () => { fetched++; return swatch.toBuffer('image/png') })
+  const text = 'แพ็กแยก 2 ถุง\nส่งพร้อมกัน'
+  const photo = { key: 'selected', index: 0, variant: 'สีเขียว', url: 'https://cf.shopee.co.th/file/fixture' }
+  const pdf = labelPdf()
+  const { image } = await renderer.render(pdf, orderId, 'spx', text, '2026-11-23T16:59:00Z', [photo])
+  const raster = await loadImage(image)
+  const canvas = createCanvas(raster.width, raster.height)
+  const context = canvas.getContext('2d')
+  context.drawImage(raster, 0, 0)
+  const strip = context.getImageData(0, 2600, raster.width, 590)
+  let greenOnLeft = false
+  let inkAtCenter = false
+  for (let offset = 0; offset < strip.data.length; offset += 4) {
+    const x = offset / 4 % strip.width
+    const [r, g, b] = strip.data.subarray(offset, offset + 3)
+    if (x < 540 && g > 200 && r < 30 && b < 30) greenOnLeft = true
+    if (Math.abs(x - raster.width / 2) < 120 && r === 217 && g === 171 && b === 56) inkAtCenter = true
+  }
+  assert.ok(greenOnLeft)
+  assert.ok(inkAtCenter)
+  await assert.rejects(renderer.render(pdf, orderId, 'spx', text, '2026-11-23T16:59:00Z',
+    Array.from({ length: 9 }, (_, index) => ({ ...photo, index }))), { issue: 'packing-fit' })
+  assert.equal(fetched, 1)
 })

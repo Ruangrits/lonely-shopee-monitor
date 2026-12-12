@@ -110,12 +110,14 @@
   function labelChanged(order: Pick<Order, 'accountId' | 'orderId'>, hasPdf: boolean, lineDelivered: boolean, labelGenerated: boolean) {
     if (labelGenerated) generatedLabelOrders = new Set([...generatedLabelOrders, orderKey(order)])
     if (lineDelivered) lineDeliveredOrders = new Set([...lineDeliveredOrders, orderKey(order)])
-    if (hasPdf) {
+    const current = marketplaceOrders.find(entry => orderKey(entry) === orderKey(order))
+    if (hasPdf && !(current?.platform === 'shopee' && current.shipping?.carrier === 'express')) {
       knownArranged.add(orderKey(order))
       marketplaceOrders = marketplaceOrders.map(current => orderKey(current) === orderKey(order) && current.shipping
         ? { ...current, shipping: { ...current.shipping, arranged: true }, status: 'ดำเนินการแล้ว' }
         : current)
     }
+    if (current?.platform === 'shopee' && current.shipping?.carrier === 'express') void feed.read()
     void updateArchive()
   }
 
@@ -197,6 +199,22 @@
     }
   }
 
+  async function resolveFailedJob(job: LabelJob) {
+    if (jobBusyId) return
+    jobBusyId = job.id
+    jobActionError = ''
+    try {
+      await shippingLabelService.resolveJob(job)
+      jobsRevision++
+      submittedJobs.delete(job.id)
+      jobs = jobs.filter(entry => entry.id !== job.id)
+    } catch (error) {
+      jobActionError = error instanceof Error ? error.message : 'ปิดงานในคิวไม่ได้'
+    } finally {
+      jobBusyId = undefined
+    }
+  }
+
   const feed = createOrderFeed(snapshot => {
     accounts = snapshot.accountSync
     marketplaceOrders = flattenAccountOrders(snapshot.accounts).map(order => knownArranged.has(orderKey(order)) && order.shipping
@@ -254,7 +272,7 @@
     </div>
   </div>
   <ShippingLabelQueuePanel {jobs} error={jobActionError || jobsLoadError} busyId={jobBusyId}
-    onEdit={() => jobActionError = 'เชื่อมบัญชีร้านค้าแล้วโหลดหน้าอีกครั้งเพื่อแก้ใบปะหน้า'} onRetry={retryLineJob} />
+    onEdit={() => jobActionError = 'เชื่อมบัญชีร้านค้าแล้วโหลดหน้าอีกครั้งเพื่อแก้ใบปะหน้า'} onRetry={retryLineJob} onResolve={resolveFailedJob} />
 {:else}
 
 <div class="min-h-screen bg-grey-50">
@@ -300,7 +318,7 @@
     </div>
   </header>
 
-  <ShippingLabelQueuePanel {jobs} error={jobActionError || jobsLoadError} busyId={jobBusyId} onEdit={editFailedJob} onRetry={retryLineJob} />
+  <ShippingLabelQueuePanel {jobs} error={jobActionError || jobsLoadError} busyId={jobBusyId} onEdit={editFailedJob} onRetry={retryLineJob} onResolve={resolveFailedJob} />
 
   <div class="mx-auto max-w-3xl px-3 pt-3 sm:px-5 sm:pt-4 lg:px-3">
     <OrderSyncStatus {accounts} />
@@ -380,6 +398,7 @@
   {@const currentLabelEntry = labelEntry}
   <ShippingLabelDialog order={labelEntry.order} localState={labelEntry.localState}
     draft={retryDraft} jobActive={openJob?.state === 'queued' || openJob?.state === 'running'}
+    failedJob={openJob?.state === 'failed' && retryDraft ? openJob : undefined}
     onClose={() => labelEntry = null}
     onChanged={(hasPdf, lineDelivered, labelGenerated) => labelChanged(currentLabelEntry.order, hasPdf, lineDelivered, labelGenerated)}
     onQueued={jobQueued} />

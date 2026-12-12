@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { orderKey } from '../../domain/order-reference.js'
-import { ShippingLabelError, type ShippingLabelDraft, type ShippingLabelIntent } from '../../domain/shipping-label.js'
+import { ShippingLabelError, type ShippingLabelDraft, type ShippingLabelIntent, type ShippingLabelIssue } from '../../domain/shipping-label.js'
 
 type Command = { kind: 'generate'; draft: ShippingLabelDraft; intent: ShippingLabelIntent }
   | { kind: 'retry-line'; imageVersion: string }
@@ -13,6 +13,8 @@ export interface ShippingLabelJobResult {
   lineAccepted?: boolean
   lineRetryUntil?: number
   error?: string
+  issue?: ShippingLabelIssue
+  photoKey?: string
 }
 
 interface JobInput {
@@ -27,6 +29,7 @@ export interface ShippingLabelJob extends JobInput, ShippingLabelJobResult {
   state: 'queued' | 'running' | 'completed' | 'failed'
   queuedAt: string
   updatedAt: string
+  resolvedAt?: string
 }
 
 export const activeLabelJob = (job: ShippingLabelJob) => job.state === 'queued' || job.state === 'running'
@@ -55,13 +58,21 @@ export class ShippingLabelQueue {
   }
 
   list() {
-    const jobs = [...this.load().values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    const jobs = [...this.load().values()].filter(job => !job.resolvedAt).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     const recent = jobs.filter(job => job.state === 'completed').slice(0, 20)
     return [...jobs.filter(job => job.state !== 'completed'), ...recent].map(labelJobSummary)
   }
 
   get(accountId: string, orderId: string) {
     return this.load().get(orderKey({ accountId, orderId }))
+  }
+
+  resolveFailed(accountId: string, orderId: string, jobId: string) {
+    const job = this.get(accountId, orderId)
+    if (!job || job.id !== jobId || job.state !== 'failed') {
+      throw new ShippingLabelError('งานใบปะหน้าเปลี่ยนแล้ว กรุณาโหลดคิวล่าสุด', 409)
+    }
+    if (!job.resolvedAt) this.save({ ...job, resolvedAt: new Date().toISOString() })
   }
 
   enqueue(input: JobInput) {
@@ -102,7 +113,7 @@ export class ShippingLabelQueue {
     const updated = new Map(this.load())
     const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString()
     for (const [key, entry] of updated) {
-      if (entry.state === 'completed' && entry.updatedAt < cutoff) updated.delete(key)
+      if (entry.resolvedAt ? entry.resolvedAt < cutoff : entry.state === 'completed' && entry.updatedAt < cutoff) updated.delete(key)
     }
     const key = orderKey(job)
     if (job.state === 'queued') updated.delete(key)
@@ -158,6 +169,8 @@ export class ShippingLabelQueue {
         ...known,
         imageVersion: known?.imageVersion ?? (job.command.kind === 'retry-line' ? job.command.imageVersion : undefined),
         error: error instanceof ShippingLabelError ? error.message : 'ทำงานไม่สำเร็จ กรุณาตรวจสถานะแล้วลองอีกครั้ง',
+        issue: error instanceof ShippingLabelError ? error.issue : undefined,
+        photoKey: error instanceof ShippingLabelError ? error.photoKey : undefined,
       }
       if (!(error instanceof ShippingLabelError)) {
         console.error('Shipping label job failed:', job.accountId, job.orderId, error instanceof Error ? error.name : 'Unknown error')
